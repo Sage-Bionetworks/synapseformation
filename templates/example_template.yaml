@@ -5,13 +5,15 @@ resources:
   data_scientists:
     type: team
     properties:
-      name: "Tyu Treat AD Data Scientists"
+      name: "Tyu Treat AD Data Scientists 2"
       description: "Group of scientists analyzing Treat-AD data"
 
   treat_ad_project:
     type: project
+    # import: syn12345   # adopt an existing project instead of creating one
+    # protect: true      # refuse to delete this resource
     properties:
-      name: "Tyu Treat AD Longitudinal Stu"
+      name: "Tyu Treat AD Longitudinal Stu 2"
       description: "Synapse project for Treat-AD longitudinal cohort"
 
   # treat_ad_project4:
