@@ -12,6 +12,8 @@ repos:
       - id: check-xml
       - id: check-yaml
         exclude: ^mkdocs\.yml$
+        # Templates use the !Ref tag, which a plain YAML loader rejects.
+        args: [--unsafe]
       - id: debug-statements
       - id: end-of-file-fixer
       - id: requirements-txt-fixer

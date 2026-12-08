@@ -26,35 +26,35 @@ resources:
     type: folder
     properties:
       name: "MRI"
-      parent: folder.imaging
+      parent: !Ref imaging
 
   imaging:
     type: folder
     properties:
       name: "Imaging"
-      parent: folder.raw_data
+      parent: !Ref raw_data
 
   raw_data:
     type: folder
     properties:
       name: "Raw Data"
-      parent: project.treat_ad_project
+      parent: !Ref treat_ad_project
 
   pet:
     type: folder
     properties:
       name: "PET"
-      parent: folder.imaging
+      parent: !Ref imaging
 
   # raw_data_view:
   #   type: entityview
   #   properties:
   #     name: "Raw Data View"
   #     type: entity_view
-  #     parent: project.treat_ad_project
+  #     parent: !Ref treat_ad_project
   #     scopes:
-  #       - folder.raw_data
-  #       - folder.imaging
+  #       - !Ref raw_data
+  #       - !Ref imaging
   #     view_type_mask: FILE
   #     columns:
   #       - name: "assay"
@@ -65,15 +65,15 @@ resources:
   project_acl:
     type: acl
     properties:
-      resource: project.treat_ad_project
+      resource: !Ref treat_ad_project
       grants:
-        - principal: team.data_scientists
+        - principal: !Ref data_scientists
           access_type: [READ, DOWNLOAD, CREATE]
 
   mri_folder_acl:
     type: acl
     properties:
-      resource: folder.mri
+      resource: !Ref mri
       grants:
-        - principal: team.data_scientists
+        - principal: !Ref data_scientists
           access_type: [READ, DOWNLOAD]

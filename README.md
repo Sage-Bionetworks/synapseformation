@@ -62,14 +62,14 @@ resources:
     type: folder
     properties:
       name: "Raw Data"
-      parent: project.study_project
+      parent: !Ref study_project
 
   raw_data_acl:
     type: acl
     properties:
-      resource: folder.raw_data
+      resource: !Ref raw_data
       grants:
-        - principal: team.data_scientists
+        - principal: !Ref data_scientists
           access_type: [READ, DOWNLOAD]
         - principal: AUTHENTICATED_USERS
           access_type: [READ]
@@ -87,7 +87,39 @@ resources:
 | `file_based_metadata_task` | `folder`, `curation_task_name`, `instructions`, `schema`, `enable_derived_annotations`, `entity_view_name`, `view_type_mask`, `column_order`, `assignee`, `authorization_mode` |
 | `record_based_metadata_task` | `folder`, `record_set_name`, `record_set_description`, `curation_task_name`, `upsert_keys`, `instructions`, `schema`, `bind_schema_to_record_set`, `enable_derived_annotations`, `column_order`, `assignee`, `authorization_mode` |
 
-References use `<type>.<logical_name>`. Resources can be listed in any order; dependencies are worked out from the references. `parent`, `resource` and `folder` may also be an existing Synapse ID such as `syn123`. A `principal` or `assignee` may be a team reference or a numeric principal ID, and a `principal` may also be `PUBLIC` or `AUTHENTICATED_USERS`. A `schema` may be a `json_schema.<name>` reference or the URI of a schema already registered in Synapse, and an `organization` may be a `schema_organization.<name>` reference or the name of an existing organization.
+### References
+
+One resource points at another with `!Ref <logical_name>`, as in AWS CloudFormation. `!Ref` is a YAML tag; in a JSON template write `{"Ref": "raw_data"}` instead (that long form works in YAML too). A reference stands for the other resource's ID, and resources can be listed in any order: dependencies are worked out from the references.
+
+`!Ref` uses the *logical name*, the key under `resources`, not the resource's `name` in Synapse. Keys are unique across all types, so `!Ref` needs no type; Synapse names can repeat freely:
+
+```yaml
+resources:
+  study_project:              # logical name, used by !Ref; must be unique
+    type: project
+    properties:
+      name: "Treat AD"        # Synapse name; may repeat
+  study_folder:
+    type: folder
+    properties:
+      name: "Treat AD"        # same Synapse name as the project is fine
+      parent: !Ref study_project
+```
+
+The type is checked where the reference is used, so `parent: !Ref data_scientists` is an error because a team cannot be a parent. A template that uses the same key twice is rejected.
+
+Any plain string is a literal, never a reference:
+
+| Property | `!Ref` to a | or a literal |
+| --- | --- | --- |
+| `parent`, `resource`, `folder` | `project` or `folder` | Synapse ID, such as `syn123` |
+| `principal`, `assignee` | `team` | numeric principal ID; `principal` also takes `PUBLIC` or `AUTHENTICATED_USERS` |
+| `schema` | `json_schema` | URI of a schema already registered in Synapse |
+| `organization` | `schema_organization` | name of an existing organization |
+
+`!Ref` is only accepted in these properties. Before 1.0.0, references were strings such as `folder.raw_data`; those are now an error that tells you which `!Ref` to write.
+
+Editors that validate YAML may flag `!Ref` as an unknown tag. For the VS Code YAML extension, add `"yaml.customTags": ["!Ref scalar"]` to your settings.
 
 Any team, project, folder or schema organization can take:
 
@@ -108,13 +140,13 @@ The curation types cover what the `synapseclient.extensions.curator` functions d
     properties:
       name: "example.org"
       grants:
-        - principal: team.curators
+        - principal: !Ref curators
           access_type: [CREATE, READ]
 
   biospecimen_schema:
     type: json_schema            # register_jsonschema
     properties:
-      organization: schema_organization.example_org
+      organization: !Ref example_org
       name: "Biospecimen"
       version: "1.0.0"
       path: schemas/biospecimen.json
@@ -122,13 +154,13 @@ The curation types cover what the `synapseclient.extensions.curator` functions d
   biospecimen_metadata:
     type: record_based_metadata_task   # create_record_based_metadata_task
     properties:
-      folder: folder.biospecimen_records
+      folder: !Ref biospecimen_records
       record_set_name: "Biospecimen records"
       record_set_description: "One row per biospecimen"
       curation_task_name: "BiospecimenRecords"
       upsert_keys: [specimenID]
       instructions: "Fill in one row for every specimen collected."
-      schema: json_schema.biospecimen_schema
+      schema: !Ref biospecimen_schema
 ```
 
 - `schema_organization` creates the organization that schemas are registered in. Organization names are global across Synapse: 6 to 250 characters in dot-separated parts that start with a letter and contain only letters and digits. `grants` work like `acl` grants: only the listed principals are managed, so you keep your own access. Synapse won't delete an organization that still has schemas, so `import` and `protect` it if other people register schemas there too.

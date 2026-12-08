@@ -16,13 +16,13 @@ resources:
     type: folder
     properties:
       name: "Raw Data"
-      parent: project.study_project
+      parent: !Ref study_project
 
   biospecimen_records:
     type: folder
     properties:
       name: "Biospecimen Metadata"
-      parent: project.study_project
+      parent: !Ref study_project
 
   # The organization schemas are registered in. Names are global in Synapse.
   # To use one that already exists, add `import: example.org` (and
@@ -33,14 +33,14 @@ resources:
     properties:
       name: "example.org"
       grants:
-        - principal: team.curators
+        - principal: !Ref curators
           access_type: [CREATE, READ]
 
   # Register a JSON schema version (curator: register_jsonschema).
   biospecimen_schema:
     type: json_schema
     properties:
-      organization: schema_organization.example_org
+      organization: !Ref example_org
       name: "Biospecimen"
       version: "1.0.0"          # bump to publish a changed body
       path: schemas/biospecimen.json
@@ -50,24 +50,24 @@ resources:
   raw_data_annotation:
     type: file_based_metadata_task
     properties:
-      folder: folder.raw_data
+      folder: !Ref raw_data
       curation_task_name: "RawDataFiles"
       instructions: "Annotate each uploaded file with its biospecimen details."
-      schema: json_schema.biospecimen_schema
+      schema: !Ref biospecimen_schema
       entity_view_name: "Raw Data metadata"
       column_order: [specimenID, individualID]
-      assignee: team.curators
+      assignee: !Ref curators
       authorization_mode: SOURCE_BENEFACTOR
 
   # Collect one record per specimen (curator: create_record_based_metadata_task).
   biospecimen_metadata:
     type: record_based_metadata_task
     properties:
-      folder: folder.biospecimen_records
+      folder: !Ref biospecimen_records
       record_set_name: "Biospecimen records"
       record_set_description: "One row per biospecimen"
       curation_task_name: "BiospecimenRecords"
       upsert_keys: [specimenID]
       instructions: "Fill in one row for every specimen collected."
-      schema: json_schema.biospecimen_schema
-      assignee: team.curators
+      schema: !Ref biospecimen_schema
+      assignee: !Ref curators

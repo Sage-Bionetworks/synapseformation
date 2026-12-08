@@ -6,6 +6,7 @@ import pulumi
 import pytest
 
 from synapseformation.engine import build_program
+from synapseformation.utils import Ref
 
 
 class Mocks(pulumi.runtime.Mocks):
@@ -52,15 +53,18 @@ def mocks():
 
 CONFIG = {
     "resources": {
-        "ds": {"type": "team", "properties": {"name": "DS", "description": "x"}},
+        "ds": {
+            "type": "team",
+            "properties": {"name": "Data Scientists", "description": "x"},
+        },
         "p": {"type": "project", "import": "syn7", "properties": {"name": "P"}},
-        "raw": {"type": "folder", "properties": {"name": "Raw", "parent": "project.p"}},
+        "raw": {"type": "folder", "properties": {"name": "Raw", "parent": Ref("p")}},
         "acl": {
             "type": "acl",
             "properties": {
-                "resource": "folder.raw",
+                "resource": Ref("raw"),
                 "grants": [
-                    {"principal": "team.ds", "access_type": ["READ"]},
+                    {"principal": Ref("ds"), "access_type": ["READ"]},
                     {"principal": "PUBLIC", "access_type": ["READ"]},
                 ],
             },
@@ -86,20 +90,20 @@ def test_references_resolve_to_created_ids(mocks):
 
 CURATOR_CONFIG = {
     "resources": {
-        "ds": {"type": "team", "properties": {"name": "DS"}},
+        "ds": {"type": "team", "properties": {"name": "Data Scientists"}},
         "p": {"type": "project", "protect": True, "properties": {"name": "P"}},
-        "raw": {"type": "folder", "properties": {"name": "Raw", "parent": "project.p"}},
+        "raw": {"type": "folder", "properties": {"name": "Raw", "parent": Ref("p")}},
         "org": {
             "type": "schema_organization",
             "properties": {
                 "name": "my.org",
-                "grants": [{"principal": "team.ds", "access_type": ["CREATE"]}],
+                "grants": [{"principal": Ref("ds"), "access_type": ["CREATE"]}],
             },
         },
         "bio": {
             "type": "json_schema",
             "properties": {
-                "organization": "schema_organization.org",
+                "organization": Ref("org"),
                 "name": "Bio",
                 "version": "1.0.0",
                 "schema": {"type": "object"},
@@ -108,24 +112,24 @@ CURATOR_CONFIG = {
         "files": {
             "type": "file_based_metadata_task",
             "properties": {
-                "folder": "folder.raw",
+                "folder": Ref("raw"),
                 "curation_task_name": "BioFiles",
                 "instructions": "annotate",
-                "schema": "json_schema.bio",
-                "assignee": "team.ds",
+                "schema": Ref("bio"),
+                "assignee": Ref("ds"),
                 "authorization_mode": "source_benefactor",
             },
         },
         "records": {
             "type": "record_based_metadata_task",
             "properties": {
-                "folder": "folder.raw",
+                "folder": Ref("raw"),
                 "record_set_name": "R",
                 "record_set_description": "d",
                 "curation_task_name": "BioRecords",
                 "upsert_keys": ["specimenID"],
                 "instructions": "fill in",
-                "schema": "json_schema.bio",
+                "schema": Ref("bio"),
             },
         },
     }

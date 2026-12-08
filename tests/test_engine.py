@@ -1,10 +1,12 @@
 """Tests for template parsing and dependency ordering"""
 
 import json
+import re
 
 import pytest
 
 from synapseformation.engine import TemplateError, parse_template, view_type_mask
+from synapseformation.utils import Ref
 
 
 def template(**resources):
@@ -15,13 +17,13 @@ EXAMPLE = template(
     acl={
         "type": "acl",
         "properties": {
-            "resource": "folder.mri",
-            "grants": [{"principal": "team.ds", "access_type": ["READ"]}],
+            "resource": Ref("mri"),
+            "grants": [{"principal": Ref("ds"), "access_type": ["READ"]}],
         },
     },
-    mri={"type": "folder", "properties": {"name": "MRI", "parent": "folder.raw"}},
-    raw={"type": "folder", "properties": {"name": "Raw", "parent": "project.p"}},
-    ds={"type": "team", "properties": {"name": "DS"}},
+    mri={"type": "folder", "properties": {"name": "MRI", "parent": Ref("raw")}},
+    raw={"type": "folder", "properties": {"name": "Raw", "parent": Ref("p")}},
+    ds={"type": "team", "properties": {"name": "Data Scientists"}},
     p={"type": "project", "properties": {"name": "P"}},
 )
 
@@ -70,8 +72,8 @@ def test_import_and_protect_are_parsed():
 def curator_template(**overrides):
     resources = dict(
         p={"type": "project", "properties": {"name": "P"}},
-        raw={"type": "folder", "properties": {"name": "Raw", "parent": "project.p"}},
-        ds={"type": "team", "properties": {"name": "DS"}},
+        raw={"type": "folder", "properties": {"name": "Raw", "parent": Ref("p")}},
+        ds={"type": "team", "properties": {"name": "Data Scientists"}},
         bio={
             "type": "json_schema",
             "properties": {
@@ -84,11 +86,11 @@ def curator_template(**overrides):
         files={
             "type": "file_based_metadata_task",
             "properties": {
-                "folder": "folder.raw",
+                "folder": Ref("raw"),
                 "curation_task_name": "BioFiles",
                 "instructions": "annotate",
-                "schema": "json_schema.bio",
-                "assignee": "team.ds",
+                "schema": Ref("bio"),
+                "assignee": Ref("ds"),
                 "view_type_mask": ["file", "FOLDER"],
             },
         },
@@ -152,11 +154,11 @@ def test_schema_organization(schema_dir):
             "import": "example.org",
             "properties": {
                 "name": "example.org",
-                "grants": [{"principal": "team.ds", "access_type": ["CREATE"]}],
+                "grants": [{"principal": Ref("ds"), "access_type": ["CREATE"]}],
             },
         }
     )
-    config["resources"]["bio"]["properties"]["organization"] = "schema_organization.org"
+    config["resources"]["bio"]["properties"]["organization"] = Ref("org")
     specs = {s.logical_name: s for s in parse_template(config, schema_dir)}
     assert specs["org"].import_id == "example.org"
     assert specs["org"].depends_on == ["ds"]
@@ -190,10 +192,13 @@ def _with(name, **props):
         (_with("bio", version="1.0"), "version must look like"),
         (_with("bio", organization="my_org"), "invalid organization name"),
         (
-            _with("bio", organization="schema_organization.nope"),
-            "unknown resource 'nope'",
+            _with("bio", organization=Ref("nope")),
+            "!Ref nope is not a resource in this template",
         ),
-        (_with("bio", organization="schema_organization.ds"), "refers to a team"),
+        (
+            _with("bio", organization=Ref("ds")),
+            "!Ref ds is a team, not a schema_organization",
+        ),
         (
             curator_template(
                 o={
@@ -232,12 +237,15 @@ def _with(name, **props):
         (_with("bio", path=None), "exactly one of 'path' or 'schema'"),
         (_with("bio", schema={"type": "object"}), "exactly one of 'path' or 'schema'"),
         (_with("bio", path="missing.json"), "not found"),
-        (_with("files", schema="json_schema.nope"), "unknown resource 'nope'"),
+        (_with("files", schema=Ref("nope")), "!Ref nope is not a resource"),
         (
-            _with("files", schema="json_schema.ds"),
-            "refers to a team, not a json_schema",
+            _with("files", schema=Ref("ds")),
+            "!Ref ds is a team, not a json_schema",
         ),
-        (_with("files", folder="team.ds"), "invalid reference"),
+        (
+            _with("files", folder=Ref("ds")),
+            "!Ref ds is a team, not a folder or project",
+        ),
         (_with("files", authorization_mode="ANYONE"), "authorization_mode must be"),
         (_with("files", view_type_mask="WIKI"), "unknown view type"),
         (_with("files", column_order="age"), "column_order: must be a list"),
@@ -265,33 +273,41 @@ def test_invalid_curator_templates(schema_dir, config, message):
     [
         ({}, "non-empty 'resources'"),
         (template(x={"type": "wiki", "properties": {}}), "unknown type 'wiki'"),
+        (
+            template(t={"type": "team", "properties": {"name": "Team (demo)"}}),
+            "invalid team name 'Team \\(demo\\)'",
+        ),
+        (
+            template(t={"type": "team", "properties": {"name": "AB"}}),
+            "invalid team name",
+        ),
         (template(x={"type": "folder", "properties": {"name": "X"}}), "missing"),
         (
             template(
                 x={"type": "folder", "properties": {"name": "X", "parent": "nope"}}
             ),
-            "invalid reference",
+            "expected !Ref <project or folder> or a Synapse ID",
         ),
         (
             template(
                 x={
                     "type": "folder",
-                    "properties": {"name": "X", "parent": "project.missing"},
+                    "properties": {"name": "X", "parent": Ref("missing")},
                 }
             ),
-            "unknown resource 'missing'",
+            "!Ref missing is not a resource in this template",
         ),
         (
             template(
-                t={"type": "team", "properties": {"name": "T"}},
-                x={"type": "folder", "properties": {"name": "X", "parent": "folder.t"}},
+                t={"type": "team", "properties": {"name": "Team T"}},
+                x={"type": "folder", "properties": {"name": "X", "parent": Ref("t")}},
             ),
-            "refers to a team, not a folder",
+            "!Ref t is a team, not a folder or project",
         ),
         (
             template(
-                a={"type": "folder", "properties": {"name": "A", "parent": "folder.b"}},
-                b={"type": "folder", "properties": {"name": "B", "parent": "folder.a"}},
+                a={"type": "folder", "properties": {"name": "A", "parent": Ref("b")}},
+                b={"type": "folder", "properties": {"name": "B", "parent": Ref("a")}},
             ),
             "cycle",
         ),
@@ -319,3 +335,87 @@ def test_invalid_curator_templates(schema_dir, config, message):
 def test_invalid_templates(config, message):
     with pytest.raises(TemplateError, match=message):
         parse_template(config)
+
+
+def _folder(parent, **extra):
+    return template(
+        p={"type": "project", "properties": {"name": "P"}},
+        x={"type": "folder", "properties": {"name": "X", "parent": parent, **extra}},
+    )
+
+
+def test_json_long_form_ref():
+    specs = {s.logical_name: s for s in parse_template(_folder({"Ref": "p"}))}
+    assert specs["x"].depends_on == ["p"]
+
+
+def test_plain_strings_are_literals(schema_dir):
+    # Dots in literal organization names and schema URIs are not references.
+    config = curator_template()
+    config["resources"]["bio"]["properties"]["organization"] = "example.org"
+    specs = {s.logical_name: s for s in parse_template(config, schema_dir)}
+    assert specs["bio"].depends_on == []
+    assert specs["records"].depends_on == []  # schema: org.other-Thing-1.0.0
+
+
+@pytest.mark.parametrize(
+    "config, message",
+    [
+        (
+            _folder("project.p"),
+            "'project.p' is a plain string, not a reference; write !Ref p",
+        ),
+        (_folder({"Ref": 3}), "Ref needs the name of a resource"),
+        (_folder(Ref("p"), description=Ref("p")), "can only use !Ref in parent"),
+        (
+            template(
+                p={"type": "project", "properties": {"name": Ref("p")}},
+            ),
+            "a project can only use !Ref in no properties",
+        ),
+        (
+            template(
+                ds={"type": "team", "properties": {"name": "Data Scientists"}},
+                a={
+                    "type": "acl",
+                    "properties": {
+                        "resource": "syn1",
+                        "grants": [{"principal": "team.ds", "access_type": ["READ"]}],
+                    },
+                },
+            ),
+            "write !Ref ds",
+        ),
+        (
+            template(
+                s={
+                    "type": "json_schema",
+                    "properties": {
+                        "organization": "my.org",
+                        "name": "n",
+                        "version": "1.0.0",
+                        "schema": {"properties": {"a": {"default": Ref("x")}}},
+                    },
+                }
+            ),
+            "!Ref is not allowed in it",
+        ),
+    ],
+)
+def test_reference_errors(config, message):
+    with pytest.raises(TemplateError, match=re.escape(message)):
+        parse_template(config)
+
+
+def test_ref_uses_the_logical_name_not_the_synapse_name():
+    specs = parse_template(
+        template(
+            study_project={"type": "project", "properties": {"name": "Treat AD"}},
+            study_folder={
+                "type": "folder",
+                "properties": {"name": "Treat AD", "parent": Ref("study_project")},
+            },
+        )
+    )
+    folder = next(s for s in specs if s.logical_name == "study_folder")
+    assert folder.depends_on == ["study_project"]
