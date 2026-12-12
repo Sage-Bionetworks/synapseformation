@@ -2,11 +2,14 @@
 
 import json
 import re
+from pathlib import Path
 
 import pytest
 
 from synapseformation.engine import TemplateError, parse_template, view_type_mask
-from synapseformation.utils import Ref
+from synapseformation.utils import Ref, read_config
+
+TEMPLATES = Path(__file__).parents[1] / "templates"
 
 
 def template(**resources):
@@ -419,3 +422,99 @@ def test_ref_uses_the_logical_name_not_the_synapse_name():
     )
     folder = next(s for s in specs if s.logical_name == "study_folder")
     assert folder.depends_on == ["study_project"]
+
+
+def storage_template(**overrides):
+    resources = dict(
+        p={"type": "project", "properties": {"name": "P"}},
+        sts={"type": "folder", "properties": {"name": "sts", "parent": Ref("p")}},
+        sts_acl={
+            "type": "acl",
+            "properties": {"resource": Ref("sts"), "exclusive": True, "grants": []},
+        },
+        loc={
+            "type": "storage_location",
+            "properties": {"bucket": "b", "sts_enabled": True},
+        },
+        dest={
+            "type": "upload_destination",
+            "depends_on": ["sts_acl"],
+            "properties": {"resource": Ref("sts"), "locations": [Ref("loc"), 12345]},
+        },
+    )
+    resources.update(overrides)
+    return template(**resources)
+
+
+def test_storage_resources_and_depends_on():
+    specs = parse_template(storage_template())
+    by_name = {s.logical_name: s for s in specs}
+    # A literal storage location ID needs no dependency.
+    assert sorted(by_name["dest"].depends_on) == ["loc", "sts", "sts_acl"]
+    assert by_name["loc"].depends_on == []
+    order = [s.logical_name for s in specs]
+    assert order.index("sts_acl") < order.index("dest")
+
+
+def test_storage_example_template():
+    config = read_config(str(TEMPLATES / "storage_template.yaml"))
+    specs = {s.logical_name: s for s in parse_template(config)}
+    assert sorted(specs["sts_uploads"].depends_on) == [
+        "sts_folder",
+        "sts_folder_acl",
+        "sts_location",
+    ]
+
+
+def _storage_with(name, depends_on=None, **props):
+    """``storage_template`` with properties (or depends_on) of one resource set."""
+    config = storage_template()
+    resource = config["resources"][name]
+    resource["properties"] = {**resource["properties"], **props}
+    for key, value in props.items():
+        if value is None:
+            del resource["properties"][key]
+    if depends_on is not None:
+        resource["depends_on"] = depends_on
+    return config
+
+
+@pytest.mark.parametrize(
+    "config, message",
+    [
+        (_storage_with("loc", bucket=None), "missing properties ['bucket']"),
+        (_storage_with("loc", bucket=""), "loc.bucket: must be a bucket name"),
+        (_storage_with("loc", bucket=Ref("p")), "can only use !Ref in no properties"),
+        (_storage_with("loc", sts_enabled="yes"), "sts_enabled: must be true or false"),
+        (_storage_with("sts_acl", exclusive=1), "exclusive: must be true or false"),
+        (_storage_with("dest", locations=[]), "locations: must be a non-empty list"),
+        (
+            _storage_with("dest", locations=["12345"]),
+            "locations[0]: expected !Ref <storage_location> or a storage location ID",
+        ),
+        (
+            _storage_with("dest", locations=[Ref("p")]),
+            "!Ref p is a project, not a storage_location",
+        ),
+        (
+            _storage_with("dest", resource=Ref("loc")),
+            "!Ref loc is a storage_location, not a folder or project",
+        ),
+        (
+            _storage_with("dest", depends_on=["nope"]),
+            "dest.depends_on: nope is not a resource in this template",
+        ),
+        (
+            _storage_with("dest", depends_on="sts_acl"),
+            "dest.depends_on: must be a list of names",
+        ),
+        (
+            _storage_with("sts_acl", depends_on=["dest"]),
+            "dependency cycle between resources: ['dest', 'sts_acl']",
+        ),
+        (_storage_with("p", depends_on=["p"]), "dependency cycle"),
+    ],
+)
+def test_invalid_storage_templates(config, message):
+    with pytest.raises(TemplateError, match=re.escape(message)):
+        parse_template(config)

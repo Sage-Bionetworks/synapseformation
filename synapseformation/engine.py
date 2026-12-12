@@ -6,20 +6,22 @@ Template format::
     name: "My study"
     resources:
       <logical_name>:
-        type: team | project | folder | acl | schema_organization | json_schema
+        type: team | project | folder | acl | storage_location
+              | upload_destination | schema_organization | json_schema
               | schema_binding | file_based_metadata_task
               | record_based_metadata_task
         import: syn123        # optional: adopt an existing team/project/folder
                               # (or organization, by name)
         protect: true         # optional: refuse to delete
+        depends_on: [other]   # optional: logical names to create first
         properties: {...}
 
 One resource points at another with ``!Ref <logical_name>`` (in JSON,
 ``{"Ref": "<logical_name>"}``), as in AWS CloudFormation. Any plain string
 is a literal: entity fields also take an existing Synapse ID (``syn123``),
 ``schema`` a registered schema URI, ``organization`` an existing
-organization name, and principals a numeric principal ID or ``PUBLIC`` /
-``AUTHENTICATED_USERS``.
+organization name, ``locations`` a storage location ID, and principals a
+numeric principal ID or ``PUBLIC`` / ``AUTHENTICATED_USERS``.
 """
 
 from __future__ import annotations
@@ -43,7 +45,9 @@ from .providers import (
     SynapseProject,
     SynapseSchemaBinding,
     SynapseSchemaOrganization,
+    SynapseStorageLocation,
     SynapseTeam,
+    SynapseUploadDestination,
     without_schema_id,
 )
 from .utils import Ref
@@ -56,6 +60,8 @@ REQUIRED_PROPERTIES = {
     "project": ["name"],
     "folder": ["name", "parent"],
     "acl": ["resource", "grants"],
+    "storage_location": ["bucket"],
+    "upload_destination": ["resource", "locations"],
     "schema_organization": ["name"],
     "json_schema": ["organization", "name", "version"],
     "schema_binding": ["resource", "schema"],
@@ -75,6 +81,7 @@ RESOURCE_TYPES = set(REQUIRED_PROPERTIES)
 REF_PROPERTIES = {
     "folder": {"parent"},
     "acl": {"resource", "grants[].principal"},
+    "upload_destination": {"resource", "locations[]"},
     "schema_organization": {"grants[].principal"},
     "json_schema": {"organization"},
     "schema_binding": {"resource", "schema"},
@@ -192,6 +199,16 @@ class _References:
             f"AUTHENTICATED_USERS, not {value!r}"
         )
 
+    def storage_location(self, value: Any, where: str) -> Optional[str]:
+        name = self.target(value, {"storage_location"}, where)
+        if name or (isinstance(value, int) and not isinstance(value, bool)):
+            return name
+        self.reject_old_syntax(value, where)
+        raise TemplateError(
+            f"{where}: expected !Ref <storage_location> or a storage location ID "
+            f"such as 12345, not {value!r}"
+        )
+
     def schema(self, value: Any, where: str) -> Optional[str]:
         name = self.target(value, {"json_schema"}, where)
         if name:
@@ -274,6 +291,11 @@ def _string_list(value: Any, where: str, allow_empty: bool = True) -> list[str]:
         qualifier = "" if allow_empty else "non-empty "
         raise TemplateError(f"{where}: must be a {qualifier}list of names")
     return value
+
+
+def _check_bool(props: dict, key: str, where: str) -> None:
+    if key in props and not isinstance(props[key], bool):
+        raise TemplateError(f"{where}.{key}: must be true or false")
 
 
 def _load_schema_body(props: dict, base_dir: Path, where: str) -> dict:
@@ -380,8 +402,23 @@ def parse_template(config: dict, base_dir: Optional[Path] = None) -> list[Resour
                 [refs.entity(props["parent"], f"{where}.parent")]
             )
         elif rtype == "acl":
+            _check_bool(props, "exclusive", where)
             deps = [refs.entity(props["resource"], f"{where}.resource")]
             spec.depends_on = _optional(deps) + refs.grants(props["grants"], where)
+        elif rtype == "storage_location":
+            if not isinstance(props["bucket"], str) or not props["bucket"]:
+                raise TemplateError(f"{where}.bucket: must be a bucket name")
+            _check_bool(props, "sts_enabled", where)
+        elif rtype == "upload_destination":
+            locations = props["locations"]
+            if not isinstance(locations, list) or not locations:
+                raise TemplateError(f"{where}.locations: must be a non-empty list")
+            deps = [refs.entity(props["resource"], f"{where}.resource")]
+            deps += [
+                refs.storage_location(location, f"{where}.locations[{i}]")
+                for i, location in enumerate(locations)
+            ]
+            spec.depends_on = _optional(deps)
         elif rtype == "schema_organization":
             _check_org_name(props["name"], f"{where}.name")
             spec.depends_on = refs.grants(props.get("grants") or [], where)
@@ -411,9 +448,23 @@ def parse_template(config: dict, base_dir: Optional[Path] = None) -> list[Resour
             if props.get("assignee") is not None:
                 deps.append(refs.principal(props["assignee"], f"{where}.assignee"))
             spec.depends_on = _optional(deps)
+        spec.depends_on += _explicit_depends_on(body, refs.types, where)
         specs[name] = spec
 
     return _topological_order(specs)
+
+
+def _explicit_depends_on(body: dict, names: dict[str, Any], where: str) -> list[str]:
+    """The resources listed in a resource's ``depends_on``."""
+    if "depends_on" not in body:
+        return []
+    deps = _string_list(body["depends_on"], f"{where}.depends_on")
+    for dep in deps:
+        if dep not in names:
+            raise TemplateError(
+                f"{where}.depends_on: {dep} is not a resource in this template"
+            )
+    return deps
 
 
 def _check_ref_placement(rtype: str, props: dict, where: str) -> None:
@@ -496,6 +547,10 @@ def build_program(
                 for g in raw or []
             ]
 
+        def location_id(location: Any) -> pulumi.Input[int]:
+            name = ref_name(location)
+            return created[name].id.apply(int) if name else int(location)
+
         def assignee(principal: Any) -> Optional[pulumi.Input[str]]:
             if principal is None:
                 return None
@@ -508,7 +563,10 @@ def build_program(
         for spec in specs:
             props = spec.properties
             logical = spec.logical_name
-            opts = pulumi.ResourceOptions(protect=spec.protect)
+            opts = pulumi.ResourceOptions(
+                protect=spec.protect,
+                depends_on=[created[name] for name in spec.depends_on],
+            )
             if spec.type == "team":
                 resource = SynapseTeam(
                     logical,
@@ -540,6 +598,22 @@ def build_program(
                     logical,
                     entity_id=pointer(props["resource"]),
                     grants=grants(props["grants"]),
+                    exclusive=bool(props.get("exclusive", False)),
+                    opts=opts,
+                )
+            elif spec.type == "storage_location":
+                resource = SynapseStorageLocation(
+                    logical,
+                    bucket=props["bucket"],
+                    base_key=props.get("base_key"),
+                    sts_enabled=bool(props.get("sts_enabled", False)),
+                    opts=opts,
+                )
+            elif spec.type == "upload_destination":
+                resource = SynapseUploadDestination(
+                    logical,
+                    entity_id=pointer(props["resource"]),
+                    locations=[location_id(v) for v in props["locations"]],
                     opts=opts,
                 )
             elif spec.type == "schema_organization":

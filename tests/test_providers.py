@@ -17,6 +17,7 @@ from synapseclient.models import (
 
 from synapseformation import providers
 from synapseformation.providers import (
+    ADMIN_ACCESS,
     FOLDER_TYPE,
     PROJECT_TYPE,
     AclProvider,
@@ -27,7 +28,9 @@ from synapseformation.providers import (
     SchemaBindingProvider,
     SchemaOrganizationProvider,
     SchemaViewProvider,
+    StorageLocationProvider,
     TeamProvider,
+    UploadDestinationProvider,
     normalize_grants,
     record_set_columns,
 )
@@ -56,6 +59,8 @@ class FakeSynapse:
     def __init__(self):
         self.entities, self.acls, self.teams = {}, {}, {}
         self.schemas, self.bindings, self.tasks, self.orgs = {}, {}, {}, {}
+        self.locations, self.settings = {}, {}
+        self.credentials = SimpleNamespace(owner_id=str(ME))
         self.next_id = 100
 
     def new_id(self):
@@ -329,6 +334,75 @@ class FakeEntityView:
         del synapse_client.entities[self.id]
 
 
+class FakeStorageLocation:
+    def __init__(
+        self,
+        storage_location_id=None,
+        storage_type=None,
+        bucket=None,
+        base_key=None,
+        sts_enabled=None,
+    ):
+        self.storage_location_id, self.storage_type = storage_location_id, storage_type
+        self.bucket, self.base_key, self.sts_enabled = bucket, base_key, sts_enabled
+        self.created_by = None
+
+    def _fill(self, data):
+        vars(self).update(data)
+        return self
+
+    def store(self, *, synapse_client):
+        assert self.storage_type.name == "EXTERNAL_S3"
+        data = dict(
+            bucket=self.bucket,
+            base_key=self.base_key,
+            sts_enabled=self.sts_enabled,
+            created_by=ME,
+        )
+        # Like Synapse: an identical location of the same user is returned.
+        for existing in synapse_client.locations.values():
+            if {k: existing[k] for k in data} == data:
+                return self._fill(existing)
+        data["storage_location_id"] = synapse_client.new_id()
+        synapse_client.locations[data["storage_location_id"]] = data
+        return self._fill(data)
+
+    def get(self, *, synapse_client):
+        if self.storage_location_id not in synapse_client.locations:
+            raise NotFound()
+        return self._fill(synapse_client.locations[self.storage_location_id])
+
+
+class FakeProjectSetting:
+    def __init__(self, id=None, project_id=None, settings_type=None, locations=None):
+        assert settings_type == "upload"
+        self.id, self.project_id, self.settings_type = id, project_id, settings_type
+        self.locations = locations or []
+
+    def get(self, *, synapse_client):
+        synapse_client.entity(self.project_id)
+        data = synapse_client.settings.get(self.project_id)
+        if data is None:
+            return None
+        self.id, self.locations = data["id"], list(data["locations"])
+        return self
+
+    def store(self, *, synapse_client):
+        assert all(type(location) is int for location in self.locations)
+        if self.id is None:
+            assert self.project_id not in synapse_client.settings, "setting exists"
+            self.id = str(synapse_client.new_id())
+        synapse_client.settings[self.project_id] = {
+            "id": self.id,
+            "locations": list(self.locations),
+        }
+        return self
+
+    def delete(self, *, synapse_client):
+        assert synapse_client.settings[self.project_id]["id"] == self.id
+        del synapse_client.settings[self.project_id]
+
+
 def fake_create_json_schema_entity_view(
     synapse_entity_id, entity_view_name, view_type_mask, column_order, syn
 ):
@@ -486,6 +560,8 @@ def syn(monkeypatch):
         "RecordSet": FakeRecordSet,
         "EntityView": FakeEntityView,
         "CurationTask": FakeCurationTask,
+        "StorageLocation": FakeStorageLocation,
+        "ProjectSetting": FakeProjectSetting,
     }.items():
         monkeypatch.setattr(providers, name, fake_cls)
     monkeypatch.setattr(
@@ -725,6 +801,259 @@ class TestAclProvider:
         )
         del syn.entities[folder]
         AclProvider().delete(f"{folder}/acl", outs)
+
+
+class TestExclusiveAcl:
+    def props(self, entity_id, *grants):
+        return {
+            "entity_id": entity_id,
+            "grants": [{"principal_id": p, "access_type": a} for p, a in grants],
+            "exclusive": True,
+        }
+
+    def test_inheriting_folder_gets_grants_and_caller_not_a_copy(self, syn):
+        project, folder = make_tree(syn)
+        syn.acls[project]["resourceAccess"].append(
+            {"principalId": 8, "accessType": ["READ", "UPDATE"]}
+        )
+        provider = AclProvider()
+        created = provider.create(self.props(folder, (7, ["READ"])))
+        assert created.outs["created_local_acl"] is True
+        assert created.outs["exclusive"] is True
+        # The project's principal 8 is not copied down.
+        assert syn.principals(folder) == {ME: ADMIN_ACCESS, 7: ["READ"]}
+
+        provider.delete(created.id, created.outs)
+        assert folder not in syn.acls
+
+    def test_removes_other_principals_and_keeps_caller_entry(self, syn):
+        project, _ = make_tree(syn)
+        syn.acls[project]["resourceAccess"] += [
+            {"principalId": 8, "accessType": ["READ"]},
+            {"principalId": 9, "accessType": ["UPDATE"]},
+        ]
+        created = AclProvider().create(
+            self.props(project, (7, ["READ"]), (9, ["READ"]))
+        )
+        assert created.outs["created_local_acl"] is False
+        # The caller's own entry is kept exactly as it was.
+        assert syn.principals(project) == {ME: ["ADMIN"], 7: ["READ"], 9: ["READ"]}
+
+    def test_principal_shared_by_hand_is_drift_and_removed(self, syn):
+        project, _ = make_tree(syn)
+        provider = AclProvider()
+        props = self.props(project, (7, ["READ"]))
+        created = provider.create(props)
+        assert provider.read(created.id, created.outs).outs == created.outs
+
+        syn.acls[project]["resourceAccess"].append(
+            {"principalId": 99, "accessType": ["READ"]}
+        )
+        read = provider.read(created.id, created.outs)
+        # Every principal but the caller is reported.
+        assert read.outs["grants"] == [
+            {"principal_id": 7, "access_type": ["READ"]},
+            {"principal_id": 99, "access_type": ["READ"]},
+        ]
+        assert read.inputs["exclusive"] is True
+        assert provider.diff(created.id, read.outs, props).changes
+
+        provider.update(created.id, read.outs, props)
+        assert syn.principals(project) == {ME: ["ADMIN"], 7: ["READ"]}
+
+    def test_lost_local_acl_is_recreated_without_inheriting(self, syn):
+        project, folder = make_tree(syn)
+        provider = AclProvider()
+        props = self.props(folder, (7, ["READ"]))
+        created = provider.create(props)
+        del syn.acls[folder]
+        read = provider.read(created.id, created.outs)
+        assert read.outs["grants"] == []
+        provider.update(created.id, read.outs, props)
+        assert syn.principals(folder) == {ME: ADMIN_ACCESS, 7: ["READ"]}
+
+    def test_rejects_grants_that_list_the_caller(self, syn):
+        project, _ = make_tree(syn)
+        props = self.props(project, (7, ["READ"]), (str(ME), ["READ"]))
+        with pytest.raises(ValueError, match=f"lists {ME}.*logged in as"):
+            AclProvider().create(props)
+        created = AclProvider().create(self.props(project, (7, ["READ"])))
+        with pytest.raises(ValueError, match="logged in as"):
+            AclProvider().update(created.id, created.outs, props)
+        assert syn.principals(project) == {ME: ["ADMIN"], 7: ["READ"]}
+
+    def test_turning_exclusive_on_or_off_is_a_change(self, syn):
+        olds = {"entity_id": "syn1", "grants": []}
+        news = dict(olds, exclusive=True)
+        assert AclProvider().diff("syn1/acl", olds, news).changes
+        assert AclProvider().diff("syn1/acl", news, olds).changes
+        assert (
+            not AclProvider()
+            .diff("syn1/acl", olds, dict(olds, exclusive=False))
+            .changes
+        )
+
+
+class TestStorageLocationProvider:
+    def props(self, **extra):
+        return {"bucket": "b", "base_key": None, "sts_enabled": False, **extra}
+
+    def test_create_read_delete(self, syn):
+        provider = StorageLocationProvider()
+        created = provider.create(self.props())
+        location_id = created.outs["storage_location_id"]
+        assert created.id == str(location_id)
+        assert created.outs["created_by"] == ME
+        assert syn.locations[location_id]["sts_enabled"] is None
+        read = provider.read(created.id, created.outs)
+        assert read.outs == created.outs
+        assert read.inputs == self.props()
+
+        provider.delete(created.id, created.outs)  # Synapse cannot delete one
+        assert location_id in syn.locations
+        assert provider.read("999", created.outs).id is None
+
+    def test_identical_location_returns_the_same_id(self, syn):
+        provider = StorageLocationProvider()
+        first = provider.create(self.props())
+        assert provider.create(self.props()).id == first.id
+        sts = provider.create(self.props(sts_enabled=True))
+        assert sts.id != first.id
+        assert syn.locations[int(sts.id)]["sts_enabled"] is True
+
+    def test_any_change_replaces(self, syn):
+        provider = StorageLocationProvider()
+        olds = self.props()
+        for key, value in [("bucket", "c"), ("base_key", "k"), ("sts_enabled", True)]:
+            result = provider.diff("1", olds, self.props(**{key: value}))
+            assert result.replaces == [key]
+        same = {"bucket": "b", "base_key": ""}
+        assert not provider.diff("1", olds, same).changes
+
+
+class TestUploadDestinationProvider:
+    def locations(self, syn, count=2):
+        provider = StorageLocationProvider()
+        return [
+            provider.create({"bucket": f"b{i}"}).outs["storage_location_id"]
+            for i in range(count)
+        ]
+
+    def test_create_read_update_delete(self, syn):
+        project, folder = make_tree(syn)
+        first, second = self.locations(syn)
+        provider = UploadDestinationProvider()
+        created = provider.create({"entity_id": folder, "locations": [first]})
+        assert created.id == f"{folder}/upload"
+        assert syn.settings[folder]["locations"] == [first]
+        assert provider.read(created.id, created.outs).outs == created.outs
+
+        news = {"entity_id": folder, "locations": [second, first]}
+        assert provider.diff(created.id, created.outs, news).changes
+        provider.update(created.id, created.outs, news)
+        assert syn.settings[folder]["locations"] == [second, first]
+
+        provider.delete(created.id, news)
+        assert folder not in syn.settings
+        provider.delete(created.id, news)
+        del syn.entities[folder]
+        provider.delete(created.id, news)  # entity gone too
+
+    def test_replaces_existing_locations(self, syn):
+        project, _ = make_tree(syn)
+        (location,) = self.locations(syn, 1)
+        syn.settings[project] = {"id": "5", "locations": [1, 2]}
+        UploadDestinationProvider().create(
+            {"entity_id": project, "locations": [location]}
+        )
+        assert syn.settings[project] == {"id": "5", "locations": [location]}
+
+    def test_drift_is_reported_and_fixed(self, syn):
+        project, _ = make_tree(syn)
+        (location,) = self.locations(syn, 1)
+        provider = UploadDestinationProvider()
+        props = {"entity_id": project, "locations": [location]}
+        created = provider.create(props)
+
+        syn.settings[project]["locations"].append(1)
+        read = provider.read(created.id, created.outs)
+        assert read.outs["locations"] == [location, 1]
+        assert provider.diff(created.id, read.outs, props).changes
+        provider.update(created.id, read.outs, props)
+        assert syn.settings[project]["locations"] == [location]
+
+        del syn.settings[project]
+        read = provider.read(created.id, created.outs)
+        assert read.id == created.id and read.outs["locations"] == []
+        provider.update(created.id, read.outs, props)
+        assert syn.settings[project]["locations"] == [location]
+
+    def test_numbers_from_state_are_not_a_change(self, syn):
+        project, _ = make_tree(syn)
+        (location,) = self.locations(syn, 1)
+        provider = UploadDestinationProvider()
+        # Pulumi keeps numbers as floats.
+        olds = {"entity_id": project, "locations": [float(location)]}
+        assert not provider.diff("x", olds, dict(olds, locations=[location])).changes
+        provider.create(olds)
+        assert syn.settings[project]["locations"] == [location]
+        pending = dict(olds, locations=["<unknown>"])
+        assert provider.diff("x", olds, pending).changes
+
+    def test_read_missing_entity_reports_deleted(self, syn):
+        read = UploadDestinationProvider().read(
+            "syn999/upload", {"entity_id": "syn999"}
+        )
+        assert read.id is None
+
+    def test_entity_change_replaces(self, syn):
+        olds = {"entity_id": "syn1", "locations": [1]}
+        news = {"entity_id": "syn2", "locations": [1]}
+        assert UploadDestinationProvider().diff("syn1/upload", olds, news).replaces == [
+            "entity_id"
+        ]
+
+
+class FakeClient:
+    """Stands in for ``synapseclient.Synapse`` to see how get_client logs in."""
+
+    logins = []
+
+    def __init__(self, **kwargs):
+        pass
+
+    def login(self, **kwargs):
+        self.logins.append(kwargs)
+
+
+class TestGetClient:
+    @pytest.fixture(autouse=True)
+    def fake_client(self, monkeypatch):
+        import synapseclient
+
+        monkeypatch.setattr(synapseclient, "Synapse", FakeClient)
+        monkeypatch.setattr(providers, "_CLIENT", None)
+        monkeypatch.delenv(providers.STAGING_ENV_VAR, raising=False)
+        FakeClient.logins = []
+
+    def test_default_login_is_unchanged(self, monkeypatch):
+        monkeypatch.delenv(providers.REQUIRE_TOKEN_ENV_VAR, raising=False)
+        monkeypatch.setenv("SYNAPSE_AUTH_TOKEN", "tok")
+        providers.get_client()
+        assert FakeClient.logins == [{"silent": True}]
+
+    def test_require_token_refuses_without_a_token(self, monkeypatch):
+        monkeypatch.setenv(providers.REQUIRE_TOKEN_ENV_VAR, "1")
+        monkeypatch.delenv("SYNAPSE_AUTH_TOKEN", raising=False)
+        with pytest.raises(RuntimeError, match="SYNAPSE_AUTH_TOKEN is not"):
+            providers.get_client()
+        assert FakeClient.logins == [] and providers._CLIENT is None
+
+    def test_require_token_logs_in_with_the_token(self, monkeypatch):
+        monkeypatch.setenv(providers.REQUIRE_TOKEN_ENV_VAR, "true")
+        monkeypatch.setenv("SYNAPSE_AUTH_TOKEN", "tok")
+        providers.get_client()
+        assert FakeClient.logins == [{"authToken": "tok", "silent": True}]
 
 
 def test_normalize_grants_merges_duplicates_and_sorts():

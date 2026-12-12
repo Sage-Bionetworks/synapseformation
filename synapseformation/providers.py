@@ -13,16 +13,18 @@ the models themselves call:
 - ACLs. ``set_permissions()`` writes one principal per request, and on an
   entity that inherits its permissions it creates a local ACL holding only
   that principal, which drops everyone else (including the creator's admin
-  access). ``AclProvider`` copies the inherited ACL down first and writes all
-  grants in one request.
+  access). ``AclProvider`` copies the inherited ACL down first (or, for an
+  exclusive ACL, starts from the logged-in user as administrator) and writes
+  all grants in one request.
 - Schema bindings and schema bodies. These endpoints take any entity ID or
   schema URI, so there is no need to load the right model class first.
 
 Dynamic providers are serialized with dill and executed in a separate
 process, so providers must not hold a logged-in client on ``self``. They get
 one from :func:`get_client`, which logs in from ``SYNAPSE_AUTH_TOKEN`` or
-``~/.synapseConfig``, against Synapse staging if ``SYNAPSEFORMATION_STAGING``
-is set.
+``~/.synapseConfig`` (only ``SYNAPSE_AUTH_TOKEN`` if
+``SYNAPSEFORMATION_REQUIRE_TOKEN`` is set), against Synapse staging if
+``SYNAPSEFORMATION_STAGING`` is set.
 """
 
 from __future__ import annotations
@@ -60,8 +62,11 @@ from synapseclient.models import (
     JSONSchema,
     Organization,
     Project,
+    ProjectSetting,
     RecordBasedMetadataTaskProperties,
     RecordSet,
+    StorageLocation,
+    StorageLocationType,
     Team,
 )
 
@@ -70,6 +75,8 @@ FOLDER_TYPE = "org.sagebionetworks.repo.model.Folder"
 
 #: Set to ``1`` to send every request to Synapse staging instead of production.
 STAGING_ENV_VAR = "SYNAPSEFORMATION_STAGING"
+#: Set to ``1`` to log in only with ``SYNAPSE_AUTH_TOKEN``, never ``~/.synapseConfig``.
+REQUIRE_TOKEN_ENV_VAR = "SYNAPSEFORMATION_REQUIRE_TOKEN"
 
 _CLIENT = None
 
@@ -78,8 +85,16 @@ def use_staging() -> bool:
     return os.environ.get(STAGING_ENV_VAR, "").lower() in {"1", "true", "yes"}
 
 
+def require_token() -> bool:
+    return os.environ.get(REQUIRE_TOKEN_ENV_VAR, "").lower() in {"1", "true", "yes"}
+
+
 def get_client():
-    """Return a logged-in Synapse client, created once per process."""
+    """Return a logged-in Synapse client, created once per process.
+
+    With ``SYNAPSEFORMATION_REQUIRE_TOKEN`` set, it logs in with
+    ``SYNAPSE_AUTH_TOKEN`` and nothing else, and raises if that is not set.
+    """
     global _CLIENT
     if _CLIENT is None:
         import synapseclient
@@ -87,13 +102,22 @@ def get_client():
 
         from . import __version__
 
+        token = os.environ.get("SYNAPSE_AUTH_TOKEN")
+        if require_token() and not token:
+            raise RuntimeError(
+                f"{REQUIRE_TOKEN_ENV_VAR} is set but SYNAPSE_AUTH_TOKEN is not; "
+                "refusing to log in with any other credentials"
+            )
         syn = synapseclient.Synapse(
             skip_checks=True,
             silent=True,
             user_agent=f"synapseformation/{__version__}",
             **(STAGING_ENDPOINTS if use_staging() else {}),
         )
-        syn.login(silent=True)
+        if require_token():
+            syn.login(authToken=token, silent=True)
+        else:
+            syn.login(silent=True)
         _CLIENT = syn
     return _CLIENT
 
@@ -401,6 +425,42 @@ def _get_local_acl(syn, entity_id: str) -> Optional[dict]:
     return _run(synapse_api.get_entity_acl(entity_id, synapse_client=syn))
 
 
+#: Synapse's Administrator permission level on an entity.
+ADMIN_ACCESS = [
+    "CHANGE_PERMISSIONS",
+    "CHANGE_SETTINGS",
+    "CREATE",
+    "DELETE",
+    "DOWNLOAD",
+    "MODERATE",
+    "READ",
+    "UPDATE",
+]
+
+
+def _caller_id(syn) -> int:
+    """The principal ID of the user synapseformation is logged in as."""
+    return int(syn.credentials.owner_id)
+
+
+def _exclusive_caller(syn, entity_id: str, grants: list[dict]) -> int:
+    """The logged-in user, after checking an exclusive ACL does not list them."""
+    caller = _caller_id(syn)
+    if caller in {g["principal_id"] for g in grants}:
+        raise ValueError(
+            f"The exclusive acl of {entity_id} lists {caller}, the Synapse user "
+            "synapseformation is logged in as: remove it from grants. That user's "
+            f"own access to {entity_id} is never changed, since it is what lets "
+            "synapseformation manage the entity"
+        )
+    return caller
+
+
+def _others(acl: dict, caller: int) -> set[int]:
+    """Every principal on ``acl`` except ``caller``."""
+    return {int(e["principalId"]) for e in acl.get("resourceAccess", [])} - {caller}
+
+
 def _apply_grants(acl: dict, grants: list[dict], remove: set[int]) -> dict:
     """Set ``grants`` on ``acl`` and drop principals in ``remove``."""
     managed = {g["principal_id"]: g["access_type"] for g in grants}
@@ -423,6 +483,12 @@ class AclProvider(ResourceProvider):
     Principals not listed in the template are left alone, so the creator's
     admin access is never removed. If this resource had to create the local
     ACL (the entity was inheriting), deleting it restores inheritance.
+
+    With ``exclusive``, the local ACL is exactly ``grants`` plus the logged-in
+    user's own entry, which is never changed: every other principal is
+    removed, and read reports them all, so access shared by hand shows as
+    drift. An inheriting entity gets a local ACL of ``grants`` and the
+    logged-in user as administrator, not a copy of the inherited one.
     """
 
     def check(self, olds: dict, news: dict) -> CheckResult:
@@ -432,28 +498,41 @@ class AclProvider(ResourceProvider):
         syn = get_client()
         entity_id = props["entity_id"]
         grants = normalize_grants(props["grants"])
+        exclusive = bool(props.get("exclusive"))
+        caller = _exclusive_caller(syn, entity_id, grants) if exclusive else None
         acl = _get_local_acl(syn, entity_id)
         created_local_acl = acl is None
         if created_local_acl:
-            benefactor = _benefactor_id(syn, entity_id)
-            inherited = _run(synapse_api.get_entity_acl(benefactor, synapse_client=syn))
-            acl = {"id": entity_id, "resourceAccess": inherited["resourceAccess"]}
+            if exclusive:
+                access = [{"principalId": caller, "accessType": ADMIN_ACCESS}]
+            else:
+                benefactor = _benefactor_id(syn, entity_id)
+                inherited = _run(
+                    synapse_api.get_entity_acl(benefactor, synapse_client=syn)
+                )
+                access = inherited["resourceAccess"]
+            acl = {"id": entity_id, "resourceAccess": access}
             acl = _apply_grants(acl, grants, remove=set())
             _run(synapse_api.post_entity_acl(entity_id, acl, synapse_client=syn))
         else:
-            acl = _apply_grants(acl, grants, remove=set())
+            remove = _others(acl, caller) if exclusive else set()
+            acl = _apply_grants(acl, grants, remove=remove)
             _run(synapse_api.put_entity_acl(entity_id, acl, synapse_client=syn))
         outs = {
             "entity_id": entity_id,
             "grants": grants,
             "created_local_acl": created_local_acl,
         }
+        if exclusive:
+            outs["exclusive"] = True
         return CreateResult(id_=f"{entity_id}/acl", outs=outs)
 
     def read(self, id_: str, props: dict) -> ReadResult:
         syn = get_client()
         entity_id = props.get("entity_id") or id_.split("/")[0]
         managed = {g["principal_id"] for g in normalize_grants(props.get("grants"))}
+        exclusive = bool(props.get("exclusive"))
+        caller = _caller_id(syn) if exclusive else None
         try:
             acl = _get_local_acl(syn, entity_id)
         except Exception as error:  # noqa: BLE001
@@ -463,7 +542,11 @@ class AclProvider(ResourceProvider):
         found = []
         for entry in (acl or {}).get("resourceAccess", []):
             principal = int(entry["principalId"])
-            if not managed or principal in managed:
+            if exclusive:
+                reported = principal != caller
+            else:
+                reported = not managed or principal in managed
+            if reported:
                 found.append(
                     {"principal_id": principal, "access_type": entry["accessType"]}
                 )
@@ -473,6 +556,8 @@ class AclProvider(ResourceProvider):
             "created_local_acl": props.get("created_local_acl", False),
         }
         inputs = {"entity_id": entity_id, "grants": outs["grants"]}
+        if exclusive:
+            outs["exclusive"] = inputs["exclusive"] = True
         return ReadResult(id_=id_, outs=outs, inputs=inputs)
 
     def diff(self, id_: str, olds: dict, news: dict) -> DiffResult:
@@ -480,8 +565,9 @@ class AclProvider(ResourceProvider):
         grants_changed = normalize_grants(olds.get("grants")) != normalize_grants(
             news.get("grants")
         )
+        exclusive_changed = bool(olds.get("exclusive")) != bool(news.get("exclusive"))
         return DiffResult(
-            changes=bool(replaces or grants_changed),
+            changes=bool(replaces or grants_changed or exclusive_changed),
             replaces=replaces,
             delete_before_replace=bool(replaces),
         )
@@ -490,6 +576,8 @@ class AclProvider(ResourceProvider):
         syn = get_client()
         entity_id = news["entity_id"]
         grants = normalize_grants(news["grants"])
+        exclusive = bool(news.get("exclusive"))
+        caller = _exclusive_caller(syn, entity_id, grants) if exclusive else None
         old_principals = {g["principal_id"] for g in normalize_grants(olds["grants"])}
         removed = old_principals - {g["principal_id"] for g in grants}
         created_local_acl = olds.get("created_local_acl", False)
@@ -498,15 +586,18 @@ class AclProvider(ResourceProvider):
             # Local ACL was removed outside synapseformation; recreate it.
             result = self.create(news)
             return UpdateResult(outs=result.outs)
+        if exclusive:
+            removed = _others(acl, caller)
         acl = _apply_grants(acl, grants, remove=removed)
         _run(synapse_api.put_entity_acl(entity_id, acl, synapse_client=syn))
-        return UpdateResult(
-            outs={
-                "entity_id": entity_id,
-                "grants": grants,
-                "created_local_acl": created_local_acl,
-            }
-        )
+        outs = {
+            "entity_id": entity_id,
+            "grants": grants,
+            "created_local_acl": created_local_acl,
+        }
+        if exclusive:
+            outs["exclusive"] = True
+        return UpdateResult(outs=outs)
 
     def delete(self, id_: str, props: dict) -> None:
         syn = get_client()
@@ -534,12 +625,214 @@ class SynapseAcl(Resource):
         resource_name: str,
         entity_id: pulumi.Input[str],
         grants: pulumi.Input[list[dict[str, Any]]],
+        exclusive: bool = False,
         opts: Optional[pulumi.ResourceOptions] = None,
     ):
         super().__init__(
             AclProvider(),
             resource_name,
-            {"entity_id": entity_id, "grants": grants, "created_local_acl": None},
+            {
+                "entity_id": entity_id,
+                "grants": grants,
+                "created_local_acl": None,
+                "exclusive": exclusive,
+            },
+            opts,
+        )
+
+
+# --------------------------------------------------------------------------
+# Storage locations and upload destinations
+# --------------------------------------------------------------------------
+
+STORAGE_LOCATION_KEYS = ["bucket", "base_key", "sts_enabled"]
+
+
+def _storage_location_inputs(props: dict) -> dict:
+    return {
+        "bucket": props.get("bucket"),
+        "base_key": props.get("base_key") or None,
+        "sts_enabled": bool(props.get("sts_enabled")),
+    }
+
+
+def _storage_location_outs(location: StorageLocation) -> dict:
+    return {
+        "bucket": location.bucket,
+        "base_key": location.base_key or None,
+        "sts_enabled": bool(location.sts_enabled),
+        "storage_location_id": location.storage_location_id,
+        "created_by": location.created_by,
+    }
+
+
+class StorageLocationProvider(ResourceProvider):
+    """Manages an external S3 storage location owned by the logged-in user.
+
+    Synapse returns the user's existing location when an identical one is
+    created, so creating it again reuses the same ID. Storage locations are
+    immutable, so any change replaces the location. Synapse has no way to
+    delete a storage location, so delete does nothing: the location stays,
+    unused once no upload destination lists it.
+    """
+
+    def create(self, props: dict) -> CreateResult:
+        inputs = _storage_location_inputs(props)
+        location = StorageLocation(
+            storage_type=StorageLocationType.EXTERNAL_S3,
+            bucket=inputs["bucket"],
+            base_key=inputs["base_key"],
+            sts_enabled=inputs["sts_enabled"] or None,
+        ).store(synapse_client=get_client())
+        return CreateResult(
+            id_=str(location.storage_location_id),
+            outs=_storage_location_outs(location),
+        )
+
+    def read(self, id_: str, props: dict) -> ReadResult:
+        try:
+            location = StorageLocation(storage_location_id=int(id_)).get(
+                synapse_client=get_client()
+            )
+        except Exception as error:  # noqa: BLE001
+            if _is_not_found(error):
+                return ReadResult(id_=None, outs={})
+            raise
+        outs = _storage_location_outs(location)
+        return ReadResult(
+            id_=id_, outs=outs, inputs=_inputs(outs, STORAGE_LOCATION_KEYS)
+        )
+
+    def diff(self, id_: str, olds: dict, news: dict) -> DiffResult:
+        replaces = _changed(
+            _storage_location_inputs(olds),
+            _storage_location_inputs(news),
+            STORAGE_LOCATION_KEYS,
+        )
+        return DiffResult(changes=bool(replaces), replaces=replaces)
+
+    def delete(self, id_: str, props: dict) -> None:
+        pass  # Synapse cannot delete a storage location.
+
+
+class SynapseStorageLocation(Resource):
+    """An external S3 storage location. ``id`` is its storage location ID."""
+
+    def __init__(
+        self,
+        resource_name: str,
+        bucket: str,
+        base_key: Optional[str] = None,
+        sts_enabled: bool = False,
+        opts: Optional[pulumi.ResourceOptions] = None,
+    ):
+        super().__init__(
+            StorageLocationProvider(),
+            resource_name,
+            {
+                "bucket": bucket,
+                "base_key": base_key,
+                "sts_enabled": sts_enabled,
+            },
+            opts,
+        )
+
+
+def normalize_locations(locations: list) -> list:
+    """Storage location IDs as ints (Pulumi stores numbers as floats)."""
+    try:
+        return [int(location) for location in locations or []]
+    except (TypeError, ValueError):
+        return list(locations)  # a location is not known yet during preview
+
+
+def _upload_setting(entity_id: str) -> Optional[ProjectSetting]:
+    return ProjectSetting(project_id=entity_id, settings_type="upload").get(
+        synapse_client=get_client()
+    )
+
+
+class UploadDestinationProvider(ResourceProvider):
+    """Sets the storage locations a project or folder uploads to.
+
+    ``locations`` replaces the container's upload locations, so they are
+    exactly the ones listed; the first is the default. Read reports the
+    container's own upload setting, so a change made by hand shows as drift.
+    Delete removes the upload setting, and the container then uploads where
+    its parent does (for a project, Synapse's default storage).
+    """
+
+    def create(self, props: dict) -> CreateResult:
+        self._set(props)
+        return CreateResult(id_=f"{props['entity_id']}/upload", outs=self._outs(props))
+
+    def read(self, id_: str, props: dict) -> ReadResult:
+        entity_id = props.get("entity_id") or id_.split("/")[0]
+        try:
+            setting = _upload_setting(entity_id)
+        except Exception as error:  # noqa: BLE001
+            if _is_not_found(error):
+                return ReadResult(id_=None, outs={})
+            raise
+        outs = self._outs(
+            {"entity_id": entity_id, "locations": setting.locations if setting else []}
+        )
+        return ReadResult(id_=id_, outs=outs, inputs=outs)
+
+    def diff(self, id_: str, olds: dict, news: dict) -> DiffResult:
+        replaces = _changed(olds, news, ["entity_id"])
+        locations_changed = normalize_locations(
+            olds.get("locations")
+        ) != normalize_locations(news.get("locations"))
+        return DiffResult(
+            changes=bool(replaces or locations_changed), replaces=replaces
+        )
+
+    def update(self, id_: str, olds: dict, news: dict) -> UpdateResult:
+        self._set(news)
+        return UpdateResult(outs=self._outs(news))
+
+    def delete(self, id_: str, props: dict) -> None:
+        try:
+            setting = _upload_setting(props["entity_id"])
+            if setting:
+                setting.delete(synapse_client=get_client())
+        except Exception as error:  # noqa: BLE001
+            if not _is_not_found(error):
+                raise
+
+    @staticmethod
+    def _set(props: dict) -> None:
+        """What ``set_storage_location()`` does, for a project or a folder."""
+        locations = normalize_locations(props["locations"])
+        setting = _upload_setting(props["entity_id"]) or ProjectSetting(
+            project_id=props["entity_id"], settings_type="upload"
+        )
+        setting.locations = locations
+        setting.store(synapse_client=get_client())
+
+    @staticmethod
+    def _outs(props: dict) -> dict:
+        return {
+            "entity_id": props["entity_id"],
+            "locations": normalize_locations(props["locations"]),
+        }
+
+
+class SynapseUploadDestination(Resource):
+    """The storage locations a project or folder uploads to."""
+
+    def __init__(
+        self,
+        resource_name: str,
+        entity_id: pulumi.Input[str],
+        locations: pulumi.Input[list[pulumi.Input[int]]],
+        opts: Optional[pulumi.ResourceOptions] = None,
+    ):
+        super().__init__(
+            UploadDestinationProvider(),
+            resource_name,
+            {"entity_id": entity_id, "locations": locations},
             opts,
         )
 

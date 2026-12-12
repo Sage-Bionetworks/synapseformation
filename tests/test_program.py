@@ -5,6 +5,7 @@ import asyncio
 import pulumi
 import pytest
 
+from synapseformation import engine
 from synapseformation.engine import build_program
 from synapseformation.utils import Ref
 
@@ -163,3 +164,50 @@ def test_curator_components_wire_children_together(mocks):
 
     outputs = [created["files"].outputs, created["records"].outputs]
     return pulumi.Output.all(*outputs).apply(check)
+
+
+STORAGE_CONFIG = {
+    "resources": {
+        "p": {"type": "project", "properties": {"name": "P"}},
+        "sts": {"type": "folder", "properties": {"name": "sts", "parent": Ref("p")}},
+        "sts_acl": {
+            "type": "acl",
+            "properties": {
+                "resource": Ref("sts"),
+                "exclusive": True,
+                "grants": [{"principal": 7, "access_type": ["READ"]}],
+            },
+        },
+        "loc": {
+            "type": "storage_location",
+            "properties": {"bucket": "b", "sts_enabled": True},
+        },
+        "dest": {
+            "type": "upload_destination",
+            "depends_on": ["sts_acl"],
+            "properties": {"resource": Ref("sts"), "locations": [Ref("loc"), 9]},
+        },
+    }
+}
+
+
+@pulumi.runtime.test
+def test_storage_resources_and_depends_on(mocks, monkeypatch):
+    depends_on = {}
+
+    class Recording(engine.SynapseUploadDestination):
+        def __init__(self, name, opts=None, **kwargs):
+            depends_on[name] = opts.depends_on
+            super().__init__(name, opts=opts, **kwargs)
+
+    monkeypatch.setattr(engine, "SynapseUploadDestination", Recording)
+    created = build_program(STORAGE_CONFIG)()
+    assert created["sts_acl"] in depends_on["dest"]
+
+    def check(_):
+        made = mocks.created
+        assert made["sts_acl"]["exclusive"] is True
+        assert made["loc"] == {"bucket": "b", "sts_enabled": True}
+        assert made["dest"] == {"entity_id": "syn-sts", "locations": [42, 9]}
+
+    return pulumi.Output.all(*[r.id for r in created.values()]).apply(check)

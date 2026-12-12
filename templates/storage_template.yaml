@@ -1,0 +1,62 @@
+version: 1
+name: "Example storage"
+resources:
+
+  study_project:
+    type: project
+    properties:
+      name: "Example Storage Study"
+
+  # An external S3 location on the bucket, made the project's only upload
+  # destination (replacing Synapse's default storage). Synapse checks that
+  # the bucket's owner.txt lists the user synapseformation logs in as.
+  bucket_location:
+    type: storage_location
+    properties:
+      bucket: example-bucket
+
+  project_uploads:
+    type: upload_destination
+    properties:
+      resource: !Ref study_project
+      locations: [!Ref bucket_location]
+
+  sts_folder:
+    type: folder
+    properties:
+      name: "sts"
+      parent: !Ref study_project
+
+  # The folder's own sharing settings: exactly these grants plus you, so
+  # only they can get STS credentials for the bucket from the folder.
+  sts_folder_acl:
+    type: acl
+    properties:
+      resource: !Ref sts_folder
+      exclusive: true
+      grants:
+        - principal: 3333333
+          access_type: [READ, DOWNLOAD, CREATE, UPDATE, DELETE]
+
+  sts_location:
+    type: storage_location
+    properties:
+      bucket: example-bucket
+      sts_enabled: true
+
+  # Set only once the folder no longer shares the project's settings.
+  sts_uploads:
+    type: upload_destination
+    depends_on: [sts_folder_acl]
+    properties:
+      resource: !Ref sts_folder
+      locations: [!Ref sts_location]
+
+  project_acl:
+    type: acl
+    properties:
+      resource: !Ref study_project
+      exclusive: true
+      grants:
+        - principal: 3333333
+          access_type: [READ, DOWNLOAD]

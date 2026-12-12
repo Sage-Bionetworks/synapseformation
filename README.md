@@ -8,7 +8,7 @@
 > [!CAUTION]
 > This project is completely AI vibe coded. Read what `plan` says it will change before you `apply`, and try new templates against Synapse staging (`--staging`) first.
 
-Manage Synapse teams, projects, folders, access controls, JSON schemas and metadata curation tasks as code, from a YAML or JSON [template](templates). `synapseformation` runs on the [Pulumi](https://www.pulumi.com/) engine, which handles state, dependency ordering, plans, drift detection and deletes. Each Synapse resource type is a Pulumi dynamic provider written in Python on top of the `synapseclient` object models.
+Manage Synapse teams, projects, folders, access controls, storage locations, upload destinations, JSON schemas and metadata curation tasks as code, from a YAML or JSON [template](templates). `synapseformation` runs on the [Pulumi](https://www.pulumi.com/) engine, which handles state, dependency ordering, plans, drift detection and deletes. Each Synapse resource type is a Pulumi dynamic provider written in Python on top of the `synapseclient` object models.
 
 ## Installation
 
@@ -20,7 +20,7 @@ pip install synapseformation
 
 You also need the [Pulumi CLI](https://www.pulumi.com/docs/install/). No Pulumi Cloud account is needed: state is kept locally by default.
 
-Synapse credentials are read from `SYNAPSE_AUTH_TOKEN` or `~/.synapseConfig`. Run commands from an activated virtual environment that has `synapseformation` installed, because Pulumi runs the providers in a separate Python process.
+Synapse credentials are read from `SYNAPSE_AUTH_TOKEN` or `~/.synapseConfig`. Set `SYNAPSEFORMATION_REQUIRE_TOKEN=1` to use only `SYNAPSE_AUTH_TOKEN`: `synapseformation` then fails if it is not set, rather than falling back to `~/.synapseConfig`. Run commands from an activated virtual environment that has `synapseformation` installed, because Pulumi runs the providers in a separate Python process.
 
 ## Usage
 
@@ -80,7 +80,9 @@ resources:
 | `team` | `name`, `description`, `can_public_join` |
 | `project` | `name`, `description` |
 | `folder` | `name`, `parent`, `description` |
-| `acl` | `resource`, `grants` (list of `principal` and `access_type`) |
+| `acl` | `resource`, `grants` (list of `principal` and `access_type`), `exclusive` |
+| `storage_location` | `bucket`, `base_key`, `sts_enabled` |
+| `upload_destination` | `resource`, `locations` (list) |
 | `schema_organization` | `name`, `grants` (as for `acl`) |
 | `json_schema` | `organization`, `name`, `version`, and `path` (a JSON file, relative to the template) or `schema` (inline) |
 | `schema_binding` | `resource`, `schema`, `enable_derived_annotations` |
@@ -116,6 +118,7 @@ Any plain string is a literal, never a reference:
 | `principal`, `assignee` | `team` | numeric principal ID; `principal` also takes `PUBLIC` or `AUTHENTICATED_USERS` |
 | `schema` | `json_schema` | URI of a schema already registered in Synapse |
 | `organization` | `schema_organization` | name of an existing organization |
+| `locations` | `storage_location` | storage location ID, such as `12345` |
 
 `!Ref` is only accepted in these properties. Before 1.0.0, references were strings such as `folder.raw_data`; those are now an error that tells you which `!Ref` to write.
 
@@ -126,9 +129,56 @@ Any team, project, folder or schema organization can take:
 - `import: <id>` to adopt an existing resource (for an organization, its name). It is updated to match the template and managed from then on, including deletion on `destroy`, so combine it with `protect` if it should outlive the stack.
 - `protect: true` to make `apply` and `destroy` refuse to delete it.
 
+Any resource can take `depends_on: [<logical_name>, ...]` to be created after other resources it does not reference (and deleted before them), as CloudFormation's `DependsOn`. The names must be in the template, and a cycle is an error.
+
 ### How ACLs behave
 
 An `acl` resource manages grants only for the principals it lists. Other entries, such as the creator's administrator access, are left alone. If the entity was inheriting its permissions, the inherited ACL is copied down first so nobody loses access. Removing the `acl` resource then restores inheritance; otherwise it removes only its own principals.
+
+With `exclusive: true`, the entity's own ACL is exactly `grants` plus your entry (the user `synapseformation` logs in as), which is never changed, since that access is what lets `synapseformation` manage the entity. Every other principal, such as anyone shared with by hand, shows as drift in `plan` and is removed by `apply`. An entity that was inheriting gets an ACL of `grants` plus you as administrator, not a copy of the inherited one. Listing yourself in an exclusive `grants` is an error.
+
+### Storage locations
+
+```yaml
+  bucket_location:
+    type: storage_location
+    properties:
+      bucket: example-bucket
+
+  project_uploads:
+    type: upload_destination
+    properties:
+      resource: !Ref study_project
+      locations: [!Ref bucket_location]
+
+  sts_folder_acl:
+    type: acl
+    properties:
+      resource: !Ref sts_folder
+      exclusive: true
+      grants:
+        - principal: 3333333
+          access_type: [READ, DOWNLOAD, CREATE, UPDATE, DELETE]
+
+  sts_location:
+    type: storage_location
+    properties:
+      bucket: example-bucket
+      sts_enabled: true
+
+  sts_uploads:
+    type: upload_destination
+    depends_on: [sts_folder_acl]   # the folder's own sharing first
+    properties:
+      resource: !Ref sts_folder
+      locations: [!Ref sts_location]
+```
+
+See [`templates/storage_template.yaml`](templates/storage_template.yaml) for the full example.
+
+- `storage_location` is an external S3 storage location of yours on `bucket` (under `base_key`, if given). Synapse checks the bucket's `owner.txt` lists you, and returns your existing location when you create an identical one. Locations cannot change, so editing any property makes a new one; Synapse cannot delete them, so a removed location stays in Synapse, unused.
+- `upload_destination` makes `locations` the project's or folder's upload locations, replacing any others (including Synapse's default storage); the first is the default. A change made by hand shows as drift. Removing it removes the upload setting, so the container uploads where its parent does.
+- With `sts_enabled: true`, principals the folder is shared with can get temporary AWS (STS) credentials for the bucket. Give the folder an exclusive `acl` and make its `upload_destination` depend on it, so it never shares the project's settings while it has an STS location.
 
 ### Metadata curation
 
@@ -182,7 +232,7 @@ project = SynapseProject("study", name="Example Study")
 SynapseFolder("raw", name="Raw Data", parent_id=project.id)
 ```
 
-The curation types are `SynapseSchemaOrganization`, `SynapseJsonSchema`, `SynapseSchemaBinding`, `FileBasedMetadataTask` and `RecordBasedMetadataTask` (the last two are Pulumi components made of `SynapseSchemaView`, `SynapseRecordSet` and `SynapseCurationTask` resources).
+Storage is `SynapseStorageLocation` and `SynapseUploadDestination`. The curation types are `SynapseSchemaOrganization`, `SynapseJsonSchema`, `SynapseSchemaBinding`, `FileBasedMetadataTask` and `RecordBasedMetadataTask` (the last two are Pulumi components made of `SynapseSchemaView`, `SynapseRecordSet` and `SynapseCurationTask` resources).
 
 ## Contributing
 
