@@ -35,6 +35,20 @@ synapseformation destroy TEMPLATE   # delete everything this template manages
 Useful options: `--diff` for property-level changes, `--yes` to skip confirmation, `--no-refresh` to skip reading Synapse first, `--stack NAME` to manage several copies of one template, and `--staging` to work against Synapse staging (`https://staging.synapse.org`) instead of production. `SYNAPSEFORMATION_STAGING=1` does the same as `--staging`.
 Set `SYNAPSEFORMATION_ENDPOINT` to a Synapse base URL, such as `https://repo-prod.dev.sagebase.org`, to work against that Synapse instead; it takes precedence over `--staging`.
 
+### Trying a template against a local Synapse
+
+[Synapse-Repository-Services](https://github.com/Sage-Bionetworks/Synapse-Repository-Services) runs any branch as a local stack with `./local/synapse up`, which seeds a certified test user and writes its token to `local/.state/user.json`.
+Point `synapseformation` at it with the endpoint and that token:
+
+```
+export SYNAPSEFORMATION_ENDPOINT=http://localhost:8080/services-repository-develop-SNAPSHOT
+export SYNAPSE_AUTH_TOKEN=<the accessToken in local/.state/user.json>
+synapseformation apply templates/example_template.yaml --yes
+```
+
+The stack records the local endpoint, so its state is never applied to another Synapse.
+`tests/test_live.py` applies a template there, checks the team, project, folder and ACL it made, and destroys them; run it with `SYNAPSEFORMATION_LIVE_TEST=1` and the two variables above.
+
 ### State
 
 Each template file gets its own Pulumi stack, named after the file. State is stored in `./.synapseformation/` unless you pass `--backend-url` or set `PULUMI_BACKEND_URL`. For shared use, put state somewhere central, for example `--backend-url s3://my-bucket/synapseformation`.
