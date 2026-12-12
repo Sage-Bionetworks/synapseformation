@@ -1478,9 +1478,19 @@ class TestUploadTaskProvider:
         assert provider.read(created.id, news).id is None
         provider.delete(created.id, news)  # a 404 means it is already gone
 
-    def test_new_project_or_data_type_deletes_old_task_first(self, syn):
-        olds = self.props()
-        for key, value in [("project_id", "syn9"), ("data_type", "upload:other")]:
-            result = UploadTaskProvider().diff("101", olds, self.props(**{key: value}))
-            assert result.replaces == [key]
-            assert result.delete_before_replace
+    def test_new_project_deletes_old_task_first(self, syn):
+        result = UploadTaskProvider().diff(
+            "101", self.props(), self.props(project_id="syn9")
+        )
+        assert result.replaces == ["project_id"]
+        assert result.delete_before_replace
+
+    def test_new_data_type_updates_the_task(self, syn):
+        provider = UploadTaskProvider()
+        created = provider.create(self.props())
+        news = self.props(data_type="upload:other")
+        diff = provider.diff(created.id, created.outs, news)
+        assert diff.changes and not diff.replaces
+        updated = provider.update(created.id, created.outs, news)
+        assert syn.requests[-1][:2] == ("PUT", "/curation/task/101")
+        assert updated.outs["data_type"] == "upload:other"

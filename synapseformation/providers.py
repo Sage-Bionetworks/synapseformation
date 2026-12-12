@@ -1606,10 +1606,10 @@ def _upload_task_outs(task: dict) -> dict:
 class UploadTaskProvider(ResourceProvider):
     """Manages a curation task with ``UploadTaskProperties``.
 
-    The resource ID is the task ID. Synapse allows one task per data type in
-    a project, so a new project or data type deletes the old task before
-    creating the new one. Synapse saves a ``runAsPrincipalId`` only from
-    that user.
+    The resource ID is the task ID. Synapse cannot move a task to another
+    project, so a new project deletes the old task before creating the new
+    one; a new data type is an update. Synapse saves a ``runAsPrincipalId``
+    only from that user.
     """
 
     def create(self, props: dict) -> CreateResult:
@@ -1629,7 +1629,7 @@ class UploadTaskProvider(ResourceProvider):
 
     def diff(self, id_: str, olds: dict, news: dict) -> DiffResult:
         olds, news = _without_nulls(olds), _without_nulls(news)
-        replaces = _changed(olds, news, ["project_id", "data_type"])
+        replaces = _changed(olds, news, ["project_id"])
         changes = _changed(olds, news, UPLOAD_TASK_KEYS)
         return DiffResult(
             changes=bool(changes),
