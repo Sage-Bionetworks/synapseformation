@@ -25,7 +25,8 @@ Dynamic providers are serialized with dill and executed in a separate
 process, so providers must not hold a logged-in client on ``self``. They get
 one from :func:`get_client`, which logs in from ``SYNAPSE_AUTH_TOKEN`` or
 ``~/.synapseConfig`` (only ``SYNAPSE_AUTH_TOKEN`` if
-``SYNAPSEFORMATION_REQUIRE_TOKEN`` is set), against Synapse staging if
+``SYNAPSEFORMATION_REQUIRE_TOKEN`` is set), against the Synapse at
+``SYNAPSEFORMATION_ENDPOINT`` if that is set, else against Synapse staging if
 ``SYNAPSEFORMATION_STAGING`` is set.
 """
 
@@ -79,28 +80,54 @@ FOLDER_TYPE = "org.sagebionetworks.repo.model.Folder"
 STAGING_ENV_VAR = "SYNAPSEFORMATION_STAGING"
 #: Set to ``1`` to log in only with ``SYNAPSE_AUTH_TOKEN``, never ``~/.synapseConfig``.
 REQUIRE_TOKEN_ENV_VAR = "SYNAPSEFORMATION_REQUIRE_TOKEN"
+#: Base URL of the Synapse to use, e.g. ``https://repo-prod.dev.sagebase.org``.
+ENDPOINT_ENV_VAR = "SYNAPSEFORMATION_ENDPOINT"
 
 _CLIENT = None
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").lower() in {"1", "true", "yes"}
+
+
 def use_staging() -> bool:
-    return os.environ.get(STAGING_ENV_VAR, "").lower() in {"1", "true", "yes"}
+    return _env_flag(STAGING_ENV_VAR)
 
 
 def require_token() -> bool:
-    return os.environ.get(REQUIRE_TOKEN_ENV_VAR, "").lower() in {"1", "true", "yes"}
+    return _env_flag(REQUIRE_TOKEN_ENV_VAR)
+
+
+def _endpoints() -> dict:
+    """The Synapse endpoints to use; empty means synapseclient's production."""
+    from synapseclient.client import STAGING_ENDPOINTS
+
+    base = os.environ.get(ENDPOINT_ENV_VAR, "").rstrip("/")
+    if base:
+        return {
+            "repoEndpoint": f"{base}/repo/v1",
+            "authEndpoint": f"{base}/auth/v1",
+            "fileHandleEndpoint": f"{base}/file/v1",
+        }
+    if require_token():
+        # A run's token must only go to the Synapse that issued it.
+        raise RuntimeError(
+            f"{REQUIRE_TOKEN_ENV_VAR} is set but {ENDPOINT_ENV_VAR} is not; "
+            "refusing to send the token to the default Synapse"
+        )
+    return STAGING_ENDPOINTS if use_staging() else {}
 
 
 def get_client():
     """Return a logged-in Synapse client, created once per process.
 
     With ``SYNAPSEFORMATION_REQUIRE_TOKEN`` set, it logs in with
-    ``SYNAPSE_AUTH_TOKEN`` and nothing else, and raises if that is not set.
+    ``SYNAPSE_AUTH_TOKEN`` and nothing else, and raises if that or
+    ``SYNAPSEFORMATION_ENDPOINT`` is not set.
     """
     global _CLIENT
     if _CLIENT is None:
         import synapseclient
-        from synapseclient.client import STAGING_ENDPOINTS
 
         from . import __version__
 
@@ -114,7 +141,7 @@ def get_client():
             skip_checks=True,
             silent=True,
             user_agent=f"synapseformation/{__version__}",
-            **(STAGING_ENDPOINTS if use_staging() else {}),
+            **_endpoints(),
         )
         if require_token():
             syn.login(authToken=token, silent=True)
@@ -479,6 +506,19 @@ def _apply_grants(acl: dict, grants: list[dict], remove: set[int]) -> dict:
     return acl
 
 
+def _acl_outs(
+    entity_id: str, grants: list[dict], created_local_acl: bool, exclusive: bool
+) -> dict:
+    outs = {
+        "entity_id": entity_id,
+        "grants": grants,
+        "created_local_acl": created_local_acl,
+    }
+    if exclusive:
+        outs["exclusive"] = True
+    return outs
+
+
 class AclProvider(ResourceProvider):
     """Manages grants for specific principals on an entity's local ACL.
 
@@ -520,13 +560,7 @@ class AclProvider(ResourceProvider):
             remove = _others(acl, caller) if exclusive else set()
             acl = _apply_grants(acl, grants, remove=remove)
             _run(synapse_api.put_entity_acl(entity_id, acl, synapse_client=syn))
-        outs = {
-            "entity_id": entity_id,
-            "grants": grants,
-            "created_local_acl": created_local_acl,
-        }
-        if exclusive:
-            outs["exclusive"] = True
+        outs = _acl_outs(entity_id, grants, created_local_acl, exclusive)
         return CreateResult(id_=f"{entity_id}/acl", outs=outs)
 
     def read(self, id_: str, props: dict) -> ReadResult:
@@ -552,14 +586,15 @@ class AclProvider(ResourceProvider):
                 found.append(
                     {"principal_id": principal, "access_type": entry["accessType"]}
                 )
-        outs = {
-            "entity_id": entity_id,
-            "grants": normalize_grants(found),
-            "created_local_acl": props.get("created_local_acl", False),
-        }
+        outs = _acl_outs(
+            entity_id,
+            normalize_grants(found),
+            props.get("created_local_acl", False),
+            exclusive,
+        )
         inputs = {"entity_id": entity_id, "grants": outs["grants"]}
         if exclusive:
-            outs["exclusive"] = inputs["exclusive"] = True
+            inputs["exclusive"] = True
         return ReadResult(id_=id_, outs=outs, inputs=inputs)
 
     def diff(self, id_: str, olds: dict, news: dict) -> DiffResult:
@@ -592,14 +627,9 @@ class AclProvider(ResourceProvider):
             removed = _others(acl, caller)
         acl = _apply_grants(acl, grants, remove=removed)
         _run(synapse_api.put_entity_acl(entity_id, acl, synapse_client=syn))
-        outs = {
-            "entity_id": entity_id,
-            "grants": grants,
-            "created_local_acl": created_local_acl,
-        }
-        if exclusive:
-            outs["exclusive"] = True
-        return UpdateResult(outs=outs)
+        return UpdateResult(
+            outs=_acl_outs(entity_id, grants, created_local_acl, exclusive)
+        )
 
     def delete(self, id_: str, props: dict) -> None:
         syn = get_client()

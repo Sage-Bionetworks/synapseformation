@@ -587,6 +587,10 @@ def _upload_with(**props):
             "run_as_principal_id: must be a numeric principal ID",
         ),
         (
+            _upload_with(run_as_principal_id=True),
+            "run_as_principal_id: must be a numeric principal ID",
+        ),
+        (
             _upload_with(next_task_template={"data_type": "qc", "executor": "x"}),
             "next_task_template: needs data_type and executor_id",
         ),

@@ -20,7 +20,7 @@ pip install synapseformation
 
 You also need the [Pulumi CLI](https://www.pulumi.com/docs/install/). No Pulumi Cloud account is needed: state is kept locally by default.
 
-Synapse credentials are read from `SYNAPSE_AUTH_TOKEN` or `~/.synapseConfig`. Set `SYNAPSEFORMATION_REQUIRE_TOKEN=1` to use only `SYNAPSE_AUTH_TOKEN`: `synapseformation` then fails if it is not set, rather than falling back to `~/.synapseConfig`. Run commands from an activated virtual environment that has `synapseformation` installed, because Pulumi runs the providers in a separate Python process.
+Synapse credentials are read from `SYNAPSE_AUTH_TOKEN` or `~/.synapseConfig`. Set `SYNAPSEFORMATION_REQUIRE_TOKEN=1` to use only `SYNAPSE_AUTH_TOKEN`: `synapseformation` then fails if it is not set, rather than falling back to `~/.synapseConfig`, and also fails if `SYNAPSEFORMATION_ENDPOINT` is not set, rather than guessing which Synapse the token is for. Run commands from an activated virtual environment that has `synapseformation` installed, because Pulumi runs the providers in a separate Python process.
 
 ## Usage
 
@@ -33,6 +33,7 @@ synapseformation destroy TEMPLATE   # delete everything this template manages
 ```
 
 Useful options: `--diff` for property-level changes, `--yes` to skip confirmation, `--no-refresh` to skip reading Synapse first, `--stack NAME` to manage several copies of one template, and `--staging` to work against Synapse staging (`https://staging.synapse.org`) instead of production. `SYNAPSEFORMATION_STAGING=1` does the same as `--staging`.
+Set `SYNAPSEFORMATION_ENDPOINT` to a Synapse base URL, such as `https://repo-prod.dev.sagebase.org`, to work against that Synapse instead; it takes precedence over `--staging`.
 
 ### State
 

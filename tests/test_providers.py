@@ -1049,7 +1049,9 @@ class FakeClient:
     logins = []
 
     def __init__(self, **kwargs):
-        pass
+        FakeClient.endpoints = {
+            k: v for k, v in kwargs.items() if k.endswith("Endpoint")
+        }
 
     def login(self, **kwargs):
         self.logins.append(kwargs)
@@ -1063,9 +1065,11 @@ class TestGetClient:
         monkeypatch.setattr(synapseclient, "Synapse", FakeClient)
         monkeypatch.setattr(providers, "_CLIENT", None)
         monkeypatch.delenv(providers.STAGING_ENV_VAR, raising=False)
+        monkeypatch.delenv(providers.ENDPOINT_ENV_VAR, raising=False)
         FakeClient.logins = []
+        FakeClient.endpoints = None
 
-    def test_default_login_is_unchanged(self, monkeypatch):
+    def test_default_login_uses_synapseclients_own_credentials(self, monkeypatch):
         monkeypatch.delenv(providers.REQUIRE_TOKEN_ENV_VAR, raising=False)
         monkeypatch.setenv("SYNAPSE_AUTH_TOKEN", "tok")
         providers.get_client()
@@ -1080,9 +1084,40 @@ class TestGetClient:
 
     def test_require_token_logs_in_with_the_token(self, monkeypatch):
         monkeypatch.setenv(providers.REQUIRE_TOKEN_ENV_VAR, "true")
+        monkeypatch.setenv(
+            providers.ENDPOINT_ENV_VAR, "https://repo-prod.dev.sagebase.org"
+        )
         monkeypatch.setenv("SYNAPSE_AUTH_TOKEN", "tok")
         providers.get_client()
         assert FakeClient.logins == [{"authToken": "tok", "silent": True}]
+
+    def test_require_token_refuses_without_an_endpoint(self, monkeypatch):
+        monkeypatch.setenv(providers.REQUIRE_TOKEN_ENV_VAR, "1")
+        monkeypatch.setenv(providers.STAGING_ENV_VAR, "1")
+        monkeypatch.setenv("SYNAPSE_AUTH_TOKEN", "tok")
+        with pytest.raises(RuntimeError, match="SYNAPSEFORMATION_ENDPOINT is not"):
+            providers.get_client()
+        assert FakeClient.endpoints is None
+        assert FakeClient.logins == [] and providers._CLIENT is None
+
+    def test_endpoint_sets_repo_auth_and_file_endpoints(self, monkeypatch):
+        monkeypatch.setenv(
+            providers.ENDPOINT_ENV_VAR, "https://repo-prod.dev.sagebase.org/"
+        )
+        monkeypatch.setenv(providers.STAGING_ENV_VAR, "1")
+        providers.get_client()
+        assert FakeClient.endpoints == {
+            "repoEndpoint": "https://repo-prod.dev.sagebase.org/repo/v1",
+            "authEndpoint": "https://repo-prod.dev.sagebase.org/auth/v1",
+            "fileHandleEndpoint": "https://repo-prod.dev.sagebase.org/file/v1",
+        }
+
+    def test_staging_uses_synapseclients_staging_endpoints(self, monkeypatch):
+        from synapseclient.client import STAGING_ENDPOINTS
+
+        monkeypatch.setenv(providers.STAGING_ENV_VAR, "yes")
+        providers.get_client()
+        assert FakeClient.endpoints == STAGING_ENDPOINTS
 
 
 def test_normalize_grants_merges_duplicates_and_sorts():
