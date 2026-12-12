@@ -120,7 +120,7 @@ ORG_NAME_PART = re.compile(r"^[A-Za-z][A-Za-z0-9]*$")
 TEAM_NAME = re.compile(r"^[A-Za-z0-9 ._-]{3,}$")
 # References before 1.0.0 were strings such as "folder.raw_data".
 OLD_REFERENCE = re.compile(r"^(?P<type>[a-z_]+)\.(?P<name>[^.\s]+)$")
-#: Stack output recording which Synapse (production or staging) a stack manages.
+#: Stack output naming the Synapse a stack manages: production, staging or a URL.
 ENVIRONMENT_OUTPUT = "_synapse_environment"
 
 
@@ -580,8 +580,9 @@ def build_program(
 ) -> Callable[[], dict[str, pulumi.Resource]]:
     """Return a Pulumi program function for the template.
 
-    ``environment`` (``production`` or ``staging``) is saved as a stack
-    output so the CLI can refuse to point a stack at the other Synapse.
+    ``environment`` (``production``, ``staging`` or an endpoint URL) is saved
+    as a stack output so the CLI can refuse to point a stack at another
+    Synapse.
     """
     specs = parse_template(config, base_dir)
 

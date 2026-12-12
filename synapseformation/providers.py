@@ -98,11 +98,16 @@ def require_token() -> bool:
     return _env_flag(REQUIRE_TOKEN_ENV_VAR)
 
 
+def endpoint() -> str:
+    """``SYNAPSEFORMATION_ENDPOINT`` without a trailing ``/``, or ``""``."""
+    return os.environ.get(ENDPOINT_ENV_VAR, "").rstrip("/")
+
+
 def _endpoints() -> dict:
     """The Synapse endpoints to use; empty means synapseclient's production."""
     from synapseclient.client import STAGING_ENDPOINTS
 
-    base = os.environ.get(ENDPOINT_ENV_VAR, "").rstrip("/")
+    base = endpoint()
     if base:
         return {
             "repoEndpoint": f"{base}/repo/v1",

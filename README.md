@@ -40,6 +40,7 @@ Set `SYNAPSEFORMATION_ENDPOINT` to a Synapse base URL, such as `https://repo-pro
 Each template file gets its own Pulumi stack, named after the file. State is stored in `./.synapseformation/` unless you pass `--backend-url` or set `PULUMI_BACKEND_URL`. For shared use, put state somewhere central, for example `--backend-url s3://my-bucket/synapseformation`.
 
 With `--staging` the stack is named `<template>-staging`. Staging is a copy of production, so the same Synapse IDs exist in both; each stack records which one it manages, and `synapseformation` refuses to run a stack against the other.
+A stack run with `SYNAPSEFORMATION_ENDPOINT` records that endpoint instead, so it is refused against production, staging or any other endpoint.
 
 ## Templates
 

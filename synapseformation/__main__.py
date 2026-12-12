@@ -13,7 +13,7 @@ import click
 
 from . import __version__
 from .engine import ENVIRONMENT_OUTPUT, TemplateError, build_program
-from .providers import STAGING_ENV_VAR, use_staging
+from .providers import ENDPOINT_ENV_VAR, STAGING_ENV_VAR, endpoint, use_staging
 from .utils import read_config
 
 PROJECT_NAME = "synapseformation"
@@ -47,7 +47,7 @@ def get_stack(template_path: str, stack_name: str | None, backend_url: str | Non
         raise click.ClickException(
             "The Pulumi CLI is required: https://www.pulumi.com/docs/install/"
         )
-    environment = "staging" if use_staging() else "production"
+    environment = endpoint() or ("staging" if use_staging() else "production")
     try:
         program = build_program(
             read_config(template_path),
@@ -87,10 +87,10 @@ def get_stack(template_path: str, stack_name: str | None, backend_url: str | Non
     )
     recorded = stack.outputs().get(ENVIRONMENT_OUTPUT)
     if recorded is not None and recorded.value != environment:
-        flag = "with" if recorded.value == "staging" else "without"
         raise click.ClickException(
             f"Stack '{stack.name}' manages Synapse {recorded.value}, not "
-            f"{environment}. Run {flag} --staging, or pick another --stack."
+            f"{environment}. Match it with --staging or {ENDPOINT_ENV_VAR}, "
+            "or pick another --stack."
         )
     return stack
 
