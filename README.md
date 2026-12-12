@@ -210,7 +210,7 @@ See [`templates/storage_template.yaml`](templates/storage_template.yaml) for the
 
 An `upload_task` is a curation task with Synapse's `UploadTaskProperties`: where a contributor's batches are stored and reported, the schema each sidecar must match, and the executor that registers each batch as the `run_as_principal_id` user.
 Synapse saves `run_as_principal_id` only from that user, so apply a template that sets it with that user's token.
-`next_task_template` is the task Synapse creates and runs each time a run of this task completes without failing.
+`next_task_template` is the task Synapse creates and runs each time a run of this task completes with outcome SUCCEEDED.
 Synapse fills in `${sourceId}` and `${batchId}` in its `data_type`, so `synapseformation` sends them as written.
 Synapse cannot move a task to another project, so a new `project` deletes the old task before creating the new one; any other change, including a new `data_type`, updates the task in place.
 The ID that `output` prints for an upload task is its task ID.
