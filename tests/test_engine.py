@@ -518,3 +518,80 @@ def _storage_with(name, depends_on=None, **props):
 def test_invalid_storage_templates(config, message):
     with pytest.raises(TemplateError, match=re.escape(message)):
         parse_template(config)
+
+
+def upload_template():
+    return storage_template(
+        ds={"type": "team", "properties": {"name": "Data Scientists"}},
+        upload={
+            "type": "upload_task",
+            "depends_on": ["dest"],
+            "properties": {
+                "project": Ref("p"),
+                "data_type": "upload:src",
+                "instructions": "Upload one batch at a time.",
+                "source_id": "src",
+                "data_storage_location": Ref("loc"),
+                "data_folder": Ref("sts"),
+                "submissions_folder": "syn2",
+                "report_folder": "syn3",
+                "sidecar_schema_id": "org-sidecar-1.0.0",
+                "executor_id": "rapid-intake",
+                "run_as_principal_id": 3481671,
+                "assignee": Ref("ds"),
+                "next_task_template": {
+                    "data_type": "qc:${sourceId}:${batchId}",
+                    "executor_id": "cirro-qc",
+                },
+            },
+        },
+    )
+
+
+def test_upload_task_references_and_depends_on():
+    specs = {s.logical_name: s for s in parse_template(upload_template())}
+    # The literal folder IDs need no dependency.
+    assert sorted(specs["upload"].depends_on) == ["dest", "ds", "loc", "p", "sts"]
+
+
+def _upload_with(**props):
+    """``upload_template`` with properties of the upload task set."""
+    config = upload_template()
+    properties = config["resources"]["upload"]["properties"]
+    properties.update(props)
+    for key, value in props.items():
+        if value is None:
+            del properties[key]
+    return config
+
+
+@pytest.mark.parametrize(
+    "config, message",
+    [
+        (
+            _upload_with(run_as_principal_id=None),
+            "missing properties ['run_as_principal_id']",
+        ),
+        (_upload_with(report_schema="x"), "unknown properties ['report_schema']"),
+        (_upload_with(project=Ref("sts")), "!Ref sts is a folder, not a project"),
+        (
+            _upload_with(data_storage_location=Ref("sts")),
+            "!Ref sts is a folder, not a storage_location",
+        ),
+        (
+            _upload_with(source_id=Ref("p")),
+            "upload.source_id: a upload_task can only use !Ref in",
+        ),
+        (
+            _upload_with(run_as_principal_id="3481671"),
+            "run_as_principal_id: must be a numeric principal ID",
+        ),
+        (
+            _upload_with(next_task_template={"data_type": "qc", "executor": "x"}),
+            "next_task_template: needs data_type and executor_id",
+        ),
+    ],
+)
+def test_invalid_upload_tasks(config, message):
+    with pytest.raises(TemplateError, match=re.escape(message)):
+        parse_template(config)

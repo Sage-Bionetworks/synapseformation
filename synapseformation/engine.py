@@ -9,7 +9,7 @@ Template format::
         type: team | project | folder | acl | storage_location
               | upload_destination | schema_organization | json_schema
               | schema_binding | file_based_metadata_task
-              | record_based_metadata_task
+              | record_based_metadata_task | upload_task
         import: syn123        # optional: adopt an existing team/project/folder
                               # (or organization, by name)
         protect: true         # optional: refuse to delete
@@ -48,6 +48,7 @@ from .providers import (
     SynapseStorageLocation,
     SynapseTeam,
     SynapseUploadDestination,
+    SynapseUploadTask,
     without_schema_id,
 )
 from .utils import Ref
@@ -75,7 +76,21 @@ REQUIRED_PROPERTIES = {
         "instructions",
         "schema",
     ],
+    "upload_task": [
+        "project",
+        "data_type",
+        "instructions",
+        "source_id",
+        "data_storage_location",
+        "data_folder",
+        "submissions_folder",
+        "report_folder",
+        "sidecar_schema_id",
+        "executor_id",
+        "run_as_principal_id",
+    ],
 }
+UPLOAD_TASK_OPTIONAL = {"report_schema_id", "assignee", "next_task_template"}
 RESOURCE_TYPES = set(REQUIRED_PROPERTIES)
 #: The properties of each type that may hold a ``!Ref`` ("[]" is any list index).
 REF_PROPERTIES = {
@@ -87,6 +102,15 @@ REF_PROPERTIES = {
     "schema_binding": {"resource", "schema"},
     "file_based_metadata_task": {"folder", "schema", "assignee"},
     "record_based_metadata_task": {"folder", "schema", "assignee"},
+    "upload_task": {
+        "project",
+        "data_storage_location",
+        "data_folder",
+        "submissions_folder",
+        "report_folder",
+        "assignee",
+        "next_task_template.assignee",
+    },
 }
 WELL_KNOWN_PRINCIPALS = {"AUTHENTICATED_USERS": 273948, "PUBLIC": 273949}
 AUTHORIZATION_MODES = {"SESSION_OWNER", "SOURCE_BENEFACTOR"}
@@ -342,6 +366,28 @@ def _check_task(rtype: str, props: dict, where: str) -> None:
         _string_list(props["upsert_keys"], f"{where}.upsert_keys", allow_empty=False)
 
 
+def _check_upload_task(props: dict, where: str) -> None:
+    allowed = set(REQUIRED_PROPERTIES["upload_task"]) | UPLOAD_TASK_OPTIONAL
+    unknown = sorted(set(props) - allowed)
+    if unknown:
+        raise TemplateError(f"{where}: unknown properties {unknown}")
+    run_as = props["run_as_principal_id"]
+    if not isinstance(run_as, int) or isinstance(run_as, bool):
+        raise TemplateError(
+            f"{where}.run_as_principal_id: must be a numeric principal ID"
+        )
+    template = props.get("next_task_template")
+    if template is None:
+        return
+    required = {"data_type", "executor_id"}
+    keys = set(template) if isinstance(template, dict) else set()
+    if not required <= keys <= required | {"assignee"}:
+        raise TemplateError(
+            f"{where}.next_task_template: needs data_type and executor_id, and "
+            "may have assignee"
+        )
+
+
 def parse_template(config: dict, base_dir: Optional[Path] = None) -> list[ResourceSpec]:
     """Validate a template and return its resources in dependency order.
 
@@ -447,6 +493,26 @@ def parse_template(config: dict, base_dir: Optional[Path] = None) -> list[Resour
                 deps.append(refs.schema(props["schema"], f"{where}.schema"))
             if props.get("assignee") is not None:
                 deps.append(refs.principal(props["assignee"], f"{where}.assignee"))
+            spec.depends_on = _optional(deps)
+        elif rtype == "upload_task":
+            _check_upload_task(props, where)
+            project = props["project"]
+            deps = [
+                refs.target(project, {"project"}, f"{where}.project")
+                or refs.entity(project, f"{where}.project"),
+                refs.storage_location(
+                    props["data_storage_location"], f"{where}.data_storage_location"
+                ),
+            ]
+            for key in ["data_folder", "submissions_folder", "report_folder"]:
+                deps.append(refs.entity(props[key], f"{where}.{key}"))
+            template = props.get("next_task_template") or {}
+            for key, principal in [
+                ("assignee", props.get("assignee")),
+                ("next_task_template.assignee", template.get("assignee")),
+            ]:
+                if principal is not None:
+                    deps.append(refs.principal(principal, f"{where}.{key}"))
             spec.depends_on = _optional(deps)
         spec.depends_on += _explicit_depends_on(body, refs.types, where)
         specs[name] = spec
@@ -658,6 +724,35 @@ def build_program(
                     column_order=props.get("column_order"),
                     assignee_principal_id=assignee(props.get("assignee")),
                     authorization_mode=authorization_mode(props),
+                    opts=opts,
+                )
+            elif spec.type == "upload_task":
+                template = props.get("next_task_template")
+                next_task = None
+                if template:
+                    next_task = {
+                        "data_type": template["data_type"],
+                        "executor_id": template["executor_id"],
+                        "assignee_principal_id": assignee(template.get("assignee")),
+                    }
+                resource = SynapseUploadTask(
+                    logical,
+                    project_id=pointer(props["project"]),
+                    data_type=props["data_type"],
+                    instructions=props["instructions"],
+                    source_id=props["source_id"],
+                    data_storage_location_id=location_id(
+                        props["data_storage_location"]
+                    ),
+                    data_folder_id=pointer(props["data_folder"]),
+                    submissions_folder_id=pointer(props["submissions_folder"]),
+                    report_folder_id=pointer(props["report_folder"]),
+                    sidecar_schema_id=props["sidecar_schema_id"],
+                    report_schema_id=props.get("report_schema_id"),
+                    executor_id=props["executor_id"],
+                    run_as_principal_id=props["run_as_principal_id"],
+                    assignee_principal_id=assignee(props.get("assignee")),
+                    next_task_template=next_task,
                     opts=opts,
                 )
             else:

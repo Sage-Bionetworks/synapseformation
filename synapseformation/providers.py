@@ -18,6 +18,8 @@ the models themselves call:
   all grants in one request.
 - Schema bindings and schema bodies. These endpoints take any entity ID or
   schema URI, so there is no need to load the right model class first.
+- Upload tasks. ``synapseclient`` has no model for ``UploadTaskProperties``,
+  so ``UploadTaskProvider`` uses the curation task REST API.
 
 Dynamic providers are serialized with dill and executed in a separate
 process, so providers must not hold a logged-in client on ``self``. They get
@@ -1549,6 +1551,164 @@ class SynapseCurationTask(Resource):
                 "record_set_id": record_set_id,
                 "assignee_principal_id": assignee_principal_id,
                 "authorization_mode": authorization_mode,
+            },
+            opts,
+        )
+
+
+# --------------------------------------------------------------------------
+# Upload tasks
+# --------------------------------------------------------------------------
+
+UPLOAD_TASK_TYPE = (
+    "org.sagebionetworks.repo.model.curation.execution.UploadTaskProperties"
+)
+UPLOAD_TASK_KEYS = [
+    "project_id",
+    "data_type",
+    "instructions",
+    "assignee_principal_id",
+    "task_properties",
+]
+
+
+def _without_nulls(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _without_nulls(v) for k, v in value.items() if v is not None}
+    return value
+
+
+def _upload_task_fields(props: dict) -> dict:
+    """The CurationTask fields an upload task sets, as Synapse's JSON."""
+    task_properties = _without_nulls(props["task_properties"])
+    # Pulumi keeps numbers as floats; Synapse wants integers.
+    for key in ["dataStorageLocationId", "runAsPrincipalId"]:
+        task_properties[key] = int(task_properties[key])
+    return {
+        "projectId": props["project_id"],
+        "dataType": props["data_type"],
+        "instructions": props["instructions"],
+        "assigneePrincipalId": props.get("assignee_principal_id"),
+        "taskProperties": task_properties,
+    }
+
+
+def _upload_task_outs(task: dict) -> dict:
+    return {
+        "project_id": task["projectId"],
+        "data_type": task["dataType"],
+        "instructions": task.get("instructions"),
+        "assignee_principal_id": task.get("assigneePrincipalId"),
+        "task_properties": task["taskProperties"],
+    }
+
+
+class UploadTaskProvider(ResourceProvider):
+    """Manages a curation task with ``UploadTaskProperties``.
+
+    The resource ID is the task ID. Synapse allows one task per data type in
+    a project, so a new project or data type deletes the old task before
+    creating the new one. Synapse saves a ``runAsPrincipalId`` only from
+    that user.
+    """
+
+    def create(self, props: dict) -> CreateResult:
+        body = _without_nulls(_upload_task_fields(props))
+        task = get_client().restPOST("/curation/task", body=json.dumps(body))
+        return CreateResult(id_=str(task["taskId"]), outs=_upload_task_outs(task))
+
+    def read(self, id_: str, props: dict) -> ReadResult:
+        try:
+            task = get_client().restGET(f"/curation/task/{id_}")
+        except Exception as error:  # noqa: BLE001
+            if _is_not_found(error):
+                return ReadResult(id_=None, outs={})
+            raise
+        outs = _upload_task_outs(task)
+        return ReadResult(id_=id_, outs=outs, inputs=outs)
+
+    def diff(self, id_: str, olds: dict, news: dict) -> DiffResult:
+        olds, news = _without_nulls(olds), _without_nulls(news)
+        replaces = _changed(olds, news, ["project_id", "data_type"])
+        changes = _changed(olds, news, UPLOAD_TASK_KEYS)
+        return DiffResult(
+            changes=bool(changes),
+            replaces=replaces,
+            delete_before_replace=bool(replaces),
+        )
+
+    def update(self, id_: str, olds: dict, news: dict) -> UpdateResult:
+        syn = get_client()
+        # The fetched task carries the etag Synapse needs, and fields the
+        # template does not manage, such as dueDate.
+        task = syn.restGET(f"/curation/task/{id_}")
+        task.update(_upload_task_fields(news))
+        task = syn.restPUT(f"/curation/task/{id_}", body=json.dumps(task))
+        return UpdateResult(outs=_upload_task_outs(task))
+
+    def delete(self, id_: str, props: dict) -> None:
+        try:
+            get_client().restDELETE(f"/curation/task/{id_}")
+        except Exception as error:  # noqa: BLE001
+            if not _is_not_found(error):
+                raise
+
+
+class SynapseUploadTask(Resource):
+    """An upload task. ``id`` is its task ID.
+
+    ``next_task_template`` is a dict of ``data_type``, ``executor_id`` and
+    optionally ``assignee_principal_id``. ``${sourceId}`` and ``${batchId}``
+    in its ``data_type`` are sent as written; Synapse fills them in.
+    """
+
+    def __init__(
+        self,
+        resource_name: str,
+        project_id: pulumi.Input[str],
+        data_type: str,
+        instructions: str,
+        source_id: str,
+        data_storage_location_id: pulumi.Input[int],
+        data_folder_id: pulumi.Input[str],
+        submissions_folder_id: pulumi.Input[str],
+        report_folder_id: pulumi.Input[str],
+        sidecar_schema_id: str,
+        executor_id: str,
+        run_as_principal_id: int,
+        report_schema_id: Optional[str] = None,
+        assignee_principal_id: Optional[pulumi.Input[str]] = None,
+        next_task_template: Optional[dict[str, Any]] = None,
+        opts: Optional[pulumi.ResourceOptions] = None,
+    ):
+        next_task = None
+        if next_task_template:
+            next_task = {
+                "dataType": next_task_template["data_type"],
+                "assigneePrincipalId": next_task_template.get("assignee_principal_id"),
+                "executorId": next_task_template["executor_id"],
+            }
+        super().__init__(
+            UploadTaskProvider(),
+            resource_name,
+            {
+                "project_id": project_id,
+                "data_type": data_type,
+                "instructions": instructions,
+                "assignee_principal_id": assignee_principal_id,
+                "task_properties": {
+                    "concreteType": UPLOAD_TASK_TYPE,
+                    "sourceId": source_id,
+                    "dataStorageLocationId": data_storage_location_id,
+                    "dataFolderId": data_folder_id,
+                    "submissionsFolderId": submissions_folder_id,
+                    "reportFolderId": report_folder_id,
+                    "sidecarSchemaId": sidecar_schema_id,
+                    "reportSchemaId": report_schema_id,
+                    "executorId": executor_id,
+                    "runAsPrincipalId": run_as_principal_id,
+                    "nextTaskTemplate": next_task,
+                },
             },
             opts,
         )

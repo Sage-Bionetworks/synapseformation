@@ -7,6 +7,7 @@ import pytest
 
 from synapseformation import engine
 from synapseformation.engine import build_program
+from synapseformation.providers import UPLOAD_TASK_TYPE
 from synapseformation.utils import Ref
 
 
@@ -209,5 +210,68 @@ def test_storage_resources_and_depends_on(mocks, monkeypatch):
         assert made["sts_acl"]["exclusive"] is True
         assert made["loc"] == {"bucket": "b", "sts_enabled": True}
         assert made["dest"] == {"entity_id": "syn-sts", "locations": [42, 9]}
+
+    return pulumi.Output.all(*[r.id for r in created.values()]).apply(check)
+
+
+UPLOAD_CONFIG = {
+    "resources": {
+        "p": {"type": "project", "properties": {"name": "P"}},
+        "data": {"type": "folder", "properties": {"name": "data", "parent": Ref("p")}},
+        "loc": {"type": "storage_location", "properties": {"bucket": "b"}},
+        "ds": {"type": "team", "properties": {"name": "Data Scientists"}},
+        "upload": {
+            "type": "upload_task",
+            "properties": {
+                "project": Ref("p"),
+                "data_type": "upload:src",
+                "instructions": "Upload one batch at a time.",
+                "source_id": "src",
+                "data_storage_location": Ref("loc"),
+                "data_folder": Ref("data"),
+                "submissions_folder": "syn2",
+                "report_folder": "syn3",
+                "sidecar_schema_id": "org-sidecar-1.0.0",
+                "report_schema_id": "org-report-1.0.0",
+                "executor_id": "rapid-intake",
+                "run_as_principal_id": 3481671,
+                "next_task_template": {
+                    "data_type": "qc:${sourceId}:${batchId}",
+                    "executor_id": "cirro-qc",
+                    "assignee": Ref("ds"),
+                },
+            },
+        },
+    }
+}
+
+
+@pulumi.runtime.test
+def test_upload_task_maps_to_synapse_fields(mocks):
+    created = build_program(UPLOAD_CONFIG)()
+
+    def check(_):
+        assert mocks.created["upload"] == {
+            "project_id": "syn-p",
+            "data_type": "upload:src",
+            "instructions": "Upload one batch at a time.",
+            "task_properties": {
+                "concreteType": UPLOAD_TASK_TYPE,
+                "sourceId": "src",
+                "dataStorageLocationId": 42,
+                "dataFolderId": "syn-data",
+                "submissionsFolderId": "syn2",
+                "reportFolderId": "syn3",
+                "sidecarSchemaId": "org-sidecar-1.0.0",
+                "reportSchemaId": "org-report-1.0.0",
+                "executorId": "rapid-intake",
+                "runAsPrincipalId": 3481671,
+                "nextTaskTemplate": {
+                    "dataType": "qc:${sourceId}:${batchId}",
+                    "assigneePrincipalId": "42",
+                    "executorId": "cirro-qc",
+                },
+            },
+        }
 
     return pulumi.Output.all(*[r.id for r in created.values()]).apply(check)

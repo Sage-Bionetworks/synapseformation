@@ -29,8 +29,10 @@ from synapseformation.providers import (
     SchemaOrganizationProvider,
     SchemaViewProvider,
     StorageLocationProvider,
+    UPLOAD_TASK_TYPE,
     TeamProvider,
     UploadDestinationProvider,
+    UploadTaskProvider,
     normalize_grants,
     record_set_columns,
 )
@@ -60,6 +62,8 @@ class FakeSynapse:
         self.entities, self.acls, self.teams = {}, {}, {}
         self.schemas, self.bindings, self.tasks, self.orgs = {}, {}, {}, {}
         self.locations, self.settings = {}, {}
+        # Upload tasks, by task ID, and the REST requests made for them.
+        self.upload_tasks, self.requests = {}, []
         self.credentials = SimpleNamespace(owner_id=str(ME))
         self.next_id = 100
 
@@ -102,18 +106,43 @@ class FakeSynapse:
             for e in self.acls[eid]["resourceAccess"]
         }
 
-    # TeamProvider.update still uses REST, because Team has no update.
+    # Team updates and upload tasks use REST, because no model covers them.
     def restGET(self, uri):
-        team_id = uri.rsplit("/", 1)[1]
-        if team_id not in self.teams:
+        store = self.upload_tasks if uri.startswith("/curation/task/") else self.teams
+        key = uri.rsplit("/", 1)[1]
+        if key not in store:
             raise NotFound()
-        return dict(self.teams[team_id])
+        return json.loads(json.dumps(store[key]))
 
     def restPUT(self, uri, body):
-        assert uri == "/team"
         body = json.loads(body)
-        self.teams[str(body["id"])] = body
-        return body
+        if uri == "/team":
+            self.teams[str(body["id"])] = body
+            return body
+        assert uri == f"/curation/task/{body['taskId']}"
+        self.requests.append(("PUT", uri, body))
+        if body["etag"] != self.upload_tasks[str(body["taskId"])]["etag"]:
+            raise Conflict(uri)
+        return self.save_upload_task(dict(body))
+
+    def restPOST(self, uri, body):
+        assert uri == "/curation/task"
+        body = json.loads(body)
+        self.requests.append(("POST", uri, body))
+        return self.save_upload_task(dict(body, taskId=self.new_id()))
+
+    def restDELETE(self, uri):
+        self.requests.append(("DELETE", uri, None))
+        if self.upload_tasks.pop(uri.rsplit("/", 1)[1], None) is None:
+            raise NotFound()
+
+    def save_upload_task(self, task):
+        properties = task["taskProperties"]
+        assert type(properties["dataStorageLocationId"]) is int
+        assert type(properties["runAsPrincipalId"]) is int
+        task["etag"] = f"etag-{self.new_id()}"
+        self.upload_tasks[str(task["taskId"])] = task
+        return json.loads(json.dumps(task))
 
 
 # ---------------------------------------------------------------- fake models
@@ -1361,3 +1390,97 @@ class TestCurationTaskProvider:
         result = CurationTaskProvider().diff("8", olds, dict(olds, data_type="Other"))
         assert result.replaces == ["data_type"]
         assert result.delete_before_replace
+
+
+UPLOAD_TASK_PROPERTIES = {
+    "concreteType": UPLOAD_TASK_TYPE,
+    "sourceId": "src",
+    "dataStorageLocationId": 12,
+    "dataFolderId": "syn2",
+    "submissionsFolderId": "syn3",
+    "reportFolderId": "syn4",
+    "sidecarSchemaId": "org-sidecar-1.0.0",
+    "executorId": "rapid-intake",
+    "runAsPrincipalId": 3481671,
+    "nextTaskTemplate": {
+        "dataType": "qc:${sourceId}:${batchId}",
+        "executorId": "cirro-qc",
+    },
+}
+
+
+class TestUploadTaskProvider:
+    def props(self, **extra):
+        task_properties = json.loads(json.dumps(UPLOAD_TASK_PROPERTIES))
+        # As Pulumi passes them: numbers as floats, and unset fields as None.
+        task_properties.update(
+            dataStorageLocationId=12.0, runAsPrincipalId=3481671.0, reportSchemaId=None
+        )
+        task_properties["nextTaskTemplate"]["assigneePrincipalId"] = None
+        return {
+            "project_id": "syn1",
+            "data_type": "upload:src",
+            "instructions": "Upload one batch at a time.",
+            "assignee_principal_id": "3",
+            "task_properties": task_properties,
+            **extra,
+        }
+
+    def test_create_read_update_delete(self, syn):
+        provider = UploadTaskProvider()
+        created = provider.create(self.props())
+        assert created.id == "101"
+        assert syn.requests == [
+            (
+                "POST",
+                "/curation/task",
+                {
+                    "projectId": "syn1",
+                    "dataType": "upload:src",
+                    "instructions": "Upload one batch at a time.",
+                    "assigneePrincipalId": "3",
+                    "taskProperties": UPLOAD_TASK_PROPERTIES,
+                },
+            )
+        ]
+        read = provider.read(created.id, created.outs)
+        assert read.outs == read.inputs == created.outs
+        assert not provider.diff(created.id, created.outs, self.props()).changes
+
+        syn.upload_tasks[created.id]["dueDate"] = "2027-01-01T00:00:00.000Z"
+        etag = syn.upload_tasks[created.id]["etag"]
+        news = self.props(instructions="Upload daily.", assignee_principal_id=None)
+        news["task_properties"]["reportSchemaId"] = "org-report-1.0.0"
+        diff = provider.diff(created.id, created.outs, news)
+        assert diff.changes and not diff.replaces
+        updated = provider.update(created.id, created.outs, news)
+        assert syn.requests[-1] == (
+            "PUT",
+            "/curation/task/101",
+            {
+                "taskId": 101,
+                "etag": etag,
+                "projectId": "syn1",
+                "dataType": "upload:src",
+                "instructions": "Upload daily.",
+                "assigneePrincipalId": None,
+                "taskProperties": dict(
+                    UPLOAD_TASK_PROPERTIES, reportSchemaId="org-report-1.0.0"
+                ),
+                # Not managed by the template, so kept.
+                "dueDate": "2027-01-01T00:00:00.000Z",
+            },
+        )
+        assert updated.outs == provider.read(created.id, news).outs
+
+        provider.delete(created.id, news)
+        assert syn.requests[-1] == ("DELETE", "/curation/task/101", None)
+        assert provider.read(created.id, news).id is None
+        provider.delete(created.id, news)  # a 404 means it is already gone
+
+    def test_new_project_or_data_type_deletes_old_task_first(self, syn):
+        olds = self.props()
+        for key, value in [("project_id", "syn9"), ("data_type", "upload:other")]:
+            result = UploadTaskProvider().diff("101", olds, self.props(**{key: value}))
+            assert result.replaces == [key]
+            assert result.delete_before_replace

@@ -8,7 +8,7 @@
 > [!CAUTION]
 > This project is completely AI vibe coded. Read what `plan` says it will change before you `apply`, and try new templates against Synapse staging (`--staging`) first.
 
-Manage Synapse teams, projects, folders, access controls, storage locations, upload destinations, JSON schemas and metadata curation tasks as code, from a YAML or JSON [template](templates). `synapseformation` runs on the [Pulumi](https://www.pulumi.com/) engine, which handles state, dependency ordering, plans, drift detection and deletes. Each Synapse resource type is a Pulumi dynamic provider written in Python on top of the `synapseclient` object models.
+Manage Synapse teams, projects, folders, access controls, storage locations, upload destinations, JSON schemas, metadata curation tasks and upload tasks as code, from a YAML or JSON [template](templates). `synapseformation` runs on the [Pulumi](https://www.pulumi.com/) engine, which handles state, dependency ordering, plans, drift detection and deletes. Each Synapse resource type is a Pulumi dynamic provider written in Python on top of the `synapseclient` object models.
 
 ## Installation
 
@@ -88,6 +88,7 @@ resources:
 | `schema_binding` | `resource`, `schema`, `enable_derived_annotations` |
 | `file_based_metadata_task` | `folder`, `curation_task_name`, `instructions`, `schema`, `enable_derived_annotations`, `entity_view_name`, `view_type_mask`, `column_order`, `assignee`, `authorization_mode` |
 | `record_based_metadata_task` | `folder`, `record_set_name`, `record_set_description`, `curation_task_name`, `upsert_keys`, `instructions`, `schema`, `bind_schema_to_record_set`, `enable_derived_annotations`, `column_order`, `assignee`, `authorization_mode` |
+| `upload_task` | `project`, `data_type`, `instructions`, `source_id`, `data_storage_location`, `data_folder`, `submissions_folder`, `report_folder`, `sidecar_schema_id`, `report_schema_id`, `executor_id`, `run_as_principal_id`, `assignee`, `next_task_template` (`data_type`, `executor_id`, `assignee`) |
 
 ### References
 
@@ -114,11 +115,12 @@ Any plain string is a literal, never a reference:
 
 | Property | `!Ref` to a | or a literal |
 | --- | --- | --- |
-| `parent`, `resource`, `folder` | `project` or `folder` | Synapse ID, such as `syn123` |
+| `parent`, `resource`, `folder`, `data_folder`, `submissions_folder`, `report_folder` | `project` or `folder` | Synapse ID, such as `syn123` |
+| `project` | `project` | Synapse ID, such as `syn123` |
 | `principal`, `assignee` | `team` | numeric principal ID; `principal` also takes `PUBLIC` or `AUTHENTICATED_USERS` |
 | `schema` | `json_schema` | URI of a schema already registered in Synapse |
 | `organization` | `schema_organization` | name of an existing organization |
-| `locations` | `storage_location` | storage location ID, such as `12345` |
+| `locations`, `data_storage_location` | `storage_location` | storage location ID, such as `12345` |
 
 `!Ref` is only accepted in these properties. Before 1.0.0, references were strings such as `folder.raw_data`; those are now an error that tells you which `!Ref` to write.
 
@@ -180,6 +182,37 @@ See [`templates/storage_template.yaml`](templates/storage_template.yaml) for the
 - `upload_destination` makes `locations` the project's or folder's upload locations, replacing any others (including Synapse's default storage); the first is the default. A change made by hand shows as drift. Removing it removes the upload setting, so the container uploads where its parent does.
 - With `sts_enabled: true`, principals the folder is shared with can get temporary AWS (STS) credentials for the bucket. Give the folder an exclusive `acl` and make its `upload_destination` depend on it, so it never shares the project's settings while it has an STS location.
 
+### Upload tasks
+
+```yaml
+  intake:
+    type: upload_task
+    properties:
+      project: !Ref study_project
+      data_type: "upload:example-source"
+      instructions: "Upload each batch with its sidecar."
+      source_id: example-source
+      data_storage_location: !Ref bucket_location
+      data_folder: !Ref data_folder
+      submissions_folder: !Ref submissions_folder
+      report_folder: !Ref report_folder
+      sidecar_schema_id: example.org-Sidecar-1.0.0
+      report_schema_id: example.org-Report-1.0.0   # optional
+      executor_id: rapid-intake
+      run_as_principal_id: 3481671
+      next_task_template:                          # optional
+        data_type: "qc:${sourceId}:${batchId}"
+        executor_id: cirro-qc
+        assignee: 3481671                          # optional
+```
+
+An `upload_task` is a curation task with Synapse's `UploadTaskProperties`: where a contributor's batches are stored and reported, the schema each sidecar must match, and the executor that registers each batch as the `run_as_principal_id` user.
+Synapse saves `run_as_principal_id` only from that user, so apply a template that sets it with that user's token.
+`next_task_template` is the task Synapse creates and runs each time a run of this task completes without failing.
+Synapse fills in `${sourceId}` and `${batchId}` in its `data_type`, so `synapseformation` sends them as written.
+Synapse allows one task per `data_type` in a project, so a new `project` or `data_type` deletes the old task before creating the new one; any other change updates the task in place.
+The ID that `output` prints for an upload task is its task ID.
+
 ### Metadata curation
 
 The curation types cover what the `synapseclient.extensions.curator` functions do, as resources that can be planned, updated and deleted. See [`templates/curator_template.yaml`](templates/curator_template.yaml) for a full example.
@@ -233,6 +266,7 @@ SynapseFolder("raw", name="Raw Data", parent_id=project.id)
 ```
 
 Storage is `SynapseStorageLocation` and `SynapseUploadDestination`. The curation types are `SynapseSchemaOrganization`, `SynapseJsonSchema`, `SynapseSchemaBinding`, `FileBasedMetadataTask` and `RecordBasedMetadataTask` (the last two are Pulumi components made of `SynapseSchemaView`, `SynapseRecordSet` and `SynapseCurationTask` resources).
+An upload task is `SynapseUploadTask`.
 
 ## Contributing
 
