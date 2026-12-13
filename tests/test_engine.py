@@ -464,6 +464,8 @@ def test_storage_example_template():
         "sts_folder_acl",
         "sts_location",
     ]
+    assert specs["bucket_location"].properties["require_entity_authorization"] is True
+    assert specs["reports_uploads"].properties["locations"] == [1]
 
 
 def _storage_with(name, depends_on=None, **props):
@@ -486,6 +488,10 @@ def _storage_with(name, depends_on=None, **props):
         (_storage_with("loc", bucket=""), "loc.bucket: must be a bucket name"),
         (_storage_with("loc", bucket=Ref("p")), "can only use !Ref in no properties"),
         (_storage_with("loc", sts_enabled="yes"), "sts_enabled: must be true or false"),
+        (
+            _storage_with("loc", require_entity_authorization=1),
+            "require_entity_authorization: must be true or false",
+        ),
         (_storage_with("sts_acl", exclusive=1), "exclusive: must be true or false"),
         (_storage_with("dest", locations=[]), "locations: must be a non-empty list"),
         (

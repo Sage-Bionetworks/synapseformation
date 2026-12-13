@@ -68,8 +68,6 @@ from synapseclient.models import (
     ProjectSetting,
     RecordBasedMetadataTaskProperties,
     RecordSet,
-    StorageLocation,
-    StorageLocationType,
     Team,
 )
 
@@ -682,7 +680,15 @@ class SynapseAcl(Resource):
 # Storage locations and upload destinations
 # --------------------------------------------------------------------------
 
-STORAGE_LOCATION_KEYS = ["bucket", "base_key", "sts_enabled"]
+STORAGE_LOCATION_KEYS = [
+    "bucket",
+    "base_key",
+    "sts_enabled",
+    "require_entity_authorization",
+]
+EXTERNAL_S3_TYPE = (
+    "org.sagebionetworks.repo.model.project.ExternalS3StorageLocationSetting"
+)
 
 
 def _storage_location_inputs(props: dict) -> dict:
@@ -690,16 +696,20 @@ def _storage_location_inputs(props: dict) -> dict:
         "bucket": props.get("bucket"),
         "base_key": props.get("base_key") or None,
         "sts_enabled": bool(props.get("sts_enabled")),
+        "require_entity_authorization": bool(props.get("require_entity_authorization")),
     }
 
 
-def _storage_location_outs(location: StorageLocation) -> dict:
+def _storage_location_outs(location: dict) -> dict:
     return {
-        "bucket": location.bucket,
-        "base_key": location.base_key or None,
-        "sts_enabled": bool(location.sts_enabled),
-        "storage_location_id": location.storage_location_id,
-        "created_by": location.created_by,
+        "bucket": location["bucket"],
+        "base_key": location.get("baseKey") or None,
+        "sts_enabled": bool(location.get("stsEnabled")),
+        "require_entity_authorization": bool(
+            location.get("requireEntityAuthorization")
+        ),
+        "storage_location_id": location["storageLocationId"],
+        "created_by": location["createdBy"],
     }
 
 
@@ -710,27 +720,32 @@ class StorageLocationProvider(ResourceProvider):
     created, so creating it again reuses the same ID. Storage locations are
     immutable, so any change replaces the location. Synapse has no way to
     delete a storage location, so delete does nothing: the location stays,
-    unused once no upload destination lists it.
+    unused once no upload destination lists it. Uses REST, because
+    synapseclient's StorageLocation has no requireEntityAuthorization.
     """
 
     def create(self, props: dict) -> CreateResult:
         inputs = _storage_location_inputs(props)
-        location = StorageLocation(
-            storage_type=StorageLocationType.EXTERNAL_S3,
-            bucket=inputs["bucket"],
-            base_key=inputs["base_key"],
-            sts_enabled=inputs["sts_enabled"] or None,
-        ).store(synapse_client=get_client())
+        body = {"concreteType": EXTERNAL_S3_TYPE, "uploadType": "S3"}
+        # A false or empty value is left out, as synapseclient leaves it out, so
+        # the location is identical to one made without it
+        for key, value in [
+            ("bucket", inputs["bucket"]),
+            ("baseKey", inputs["base_key"]),
+            ("stsEnabled", inputs["sts_enabled"]),
+            ("requireEntityAuthorization", inputs["require_entity_authorization"]),
+        ]:
+            if value:
+                body[key] = value
+        location = get_client().restPOST("/storageLocation", body=json.dumps(body))
         return CreateResult(
-            id_=str(location.storage_location_id),
+            id_=str(location["storageLocationId"]),
             outs=_storage_location_outs(location),
         )
 
     def read(self, id_: str, props: dict) -> ReadResult:
         try:
-            location = StorageLocation(storage_location_id=int(id_)).get(
-                synapse_client=get_client()
-            )
+            location = get_client().restGET(f"/storageLocation/{int(id_)}")
         except Exception as error:  # noqa: BLE001
             if _is_not_found(error):
                 return ReadResult(id_=None, outs={})
@@ -761,6 +776,7 @@ class SynapseStorageLocation(Resource):
         bucket: str,
         base_key: Optional[str] = None,
         sts_enabled: bool = False,
+        require_entity_authorization: bool = False,
         opts: Optional[pulumi.ResourceOptions] = None,
     ):
         super().__init__(
@@ -770,6 +786,7 @@ class SynapseStorageLocation(Resource):
                 "bucket": bucket,
                 "base_key": base_key,
                 "sts_enabled": sts_enabled,
+                "require_entity_authorization": require_entity_authorization,
             },
             opts,
         )

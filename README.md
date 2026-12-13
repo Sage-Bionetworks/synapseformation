@@ -83,7 +83,7 @@ resources:
 | `project` | `name`, `description` |
 | `folder` | `name`, `parent`, `description` |
 | `acl` | `resource`, `grants` (list of `principal` and `access_type`), `exclusive` |
-| `storage_location` | `bucket`, `base_key`, `sts_enabled` |
+| `storage_location` | `bucket`, `base_key`, `sts_enabled`, `require_entity_authorization` |
 | `upload_destination` | `resource`, `locations` (list) |
 | `schema_organization` | `name`, `grants` (as for `acl`) |
 | `json_schema` | `organization`, `name`, `version`, and `path` (a JSON file, relative to the template) or `schema` (inline) |
@@ -183,6 +183,7 @@ See [`templates/storage_template.yaml`](templates/storage_template.yaml) for the
 - `storage_location` is an external S3 storage location of yours on `bucket` (under `base_key`, if given). Synapse checks the bucket's `owner.txt` lists you, and returns your existing location when you create an identical one. Locations cannot change, so editing any property makes a new one; Synapse cannot delete them, so a removed location stays in Synapse, unused.
 - `upload_destination` makes `locations` the project's or folder's upload locations, replacing any others (including Synapse's default storage); the first is the default. A change made by hand shows as drift. Removing it removes the upload setting, so the container uploads where its parent does.
 - With `sts_enabled: true`, principals the folder is shared with can get temporary AWS (STS) credentials for the bucket. Give the folder an exclusive `acl` and make its `upload_destination` depend on it, so it never shares the project's settings while it has an STS location.
+- With `require_entity_authorization: true`, Synapse protects the location's files, and those of every location on the same bucket under its `base_key`: each is served only through the one FileEntity whose data file it is, to whoever that entity lets download it, and can't be a RecordSet's data file, a wiki attachment or a message body. Synapse refuses it together with `sts_enabled`. A folder whose files must not be protected, such as one holding RecordSets, gets Synapse's default storage, location `1`, as its `upload_destination`.
 
 ### Upload tasks
 

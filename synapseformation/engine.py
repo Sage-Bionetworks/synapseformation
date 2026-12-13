@@ -455,6 +455,7 @@ def parse_template(config: dict, base_dir: Optional[Path] = None) -> list[Resour
             if not isinstance(props["bucket"], str) or not props["bucket"]:
                 raise TemplateError(f"{where}.bucket: must be a bucket name")
             _check_bool(props, "sts_enabled", where)
+            _check_bool(props, "require_entity_authorization", where)
         elif rtype == "upload_destination":
             locations = props["locations"]
             if not isinstance(locations, list) or not locations:
@@ -674,6 +675,9 @@ def build_program(
                     bucket=props["bucket"],
                     base_key=props.get("base_key"),
                     sts_enabled=bool(props.get("sts_enabled", False)),
+                    require_entity_authorization=bool(
+                        props.get("require_entity_authorization", False)
+                    ),
                     opts=opts,
                 )
             elif spec.type == "upload_destination":

@@ -106,9 +106,12 @@ class FakeSynapse:
             for e in self.acls[eid]["resourceAccess"]
         }
 
-    # Team updates and upload tasks use REST, because no model covers them.
+    # Team updates, upload tasks and storage locations use REST, because no
+    # model covers them.
     def restGET(self, uri):
         store = self.upload_tasks if uri.startswith("/curation/task/") else self.teams
+        if uri.startswith("/storageLocation/"):
+            store = self.locations
         key = uri.rsplit("/", 1)[1]
         if key not in store:
             raise NotFound()
@@ -126,8 +129,10 @@ class FakeSynapse:
         return self.save_upload_task(dict(body))
 
     def restPOST(self, uri, body):
-        assert uri == "/curation/task"
         body = json.loads(body)
+        if uri == "/storageLocation":
+            return self.create_location(body)
+        assert uri == "/curation/task"
         self.requests.append(("POST", uri, body))
         return self.save_upload_task(dict(body, taskId=self.new_id()))
 
@@ -135,6 +140,21 @@ class FakeSynapse:
         self.requests.append(("DELETE", uri, None))
         if self.upload_tasks.pop(uri.rsplit("/", 1)[1], None) is None:
             raise NotFound()
+
+    def create_location(self, body):
+        """Like Synapse: an identical location of the same user is returned."""
+        assert body.pop("concreteType").endswith(".ExternalS3StorageLocationSetting")
+        assert body.pop("uploadType") == "S3"
+        assert all(body.values()), "a false or empty value is left out"
+        location = dict(body, createdBy=ME)
+        for existing in self.locations.values():
+            if {
+                k: v for k, v in existing.items() if k != "storageLocationId"
+            } == location:
+                return dict(existing)
+        location["storageLocationId"] = self.new_id()
+        self.locations[str(location["storageLocationId"])] = location
+        return dict(location)
 
     def save_upload_task(self, task):
         properties = task["taskProperties"]
@@ -363,45 +383,6 @@ class FakeEntityView:
         del synapse_client.entities[self.id]
 
 
-class FakeStorageLocation:
-    def __init__(
-        self,
-        storage_location_id=None,
-        storage_type=None,
-        bucket=None,
-        base_key=None,
-        sts_enabled=None,
-    ):
-        self.storage_location_id, self.storage_type = storage_location_id, storage_type
-        self.bucket, self.base_key, self.sts_enabled = bucket, base_key, sts_enabled
-        self.created_by = None
-
-    def _fill(self, data):
-        vars(self).update(data)
-        return self
-
-    def store(self, *, synapse_client):
-        assert self.storage_type.name == "EXTERNAL_S3"
-        data = dict(
-            bucket=self.bucket,
-            base_key=self.base_key,
-            sts_enabled=self.sts_enabled,
-            created_by=ME,
-        )
-        # Like Synapse: an identical location of the same user is returned.
-        for existing in synapse_client.locations.values():
-            if {k: existing[k] for k in data} == data:
-                return self._fill(existing)
-        data["storage_location_id"] = synapse_client.new_id()
-        synapse_client.locations[data["storage_location_id"]] = data
-        return self._fill(data)
-
-    def get(self, *, synapse_client):
-        if self.storage_location_id not in synapse_client.locations:
-            raise NotFound()
-        return self._fill(synapse_client.locations[self.storage_location_id])
-
-
 class FakeProjectSetting:
     def __init__(self, id=None, project_id=None, settings_type=None, locations=None):
         assert settings_type == "upload"
@@ -589,7 +570,6 @@ def syn(monkeypatch):
         "RecordSet": FakeRecordSet,
         "EntityView": FakeEntityView,
         "CurationTask": FakeCurationTask,
-        "StorageLocation": FakeStorageLocation,
         "ProjectSetting": FakeProjectSetting,
     }.items():
         monkeypatch.setattr(providers, name, fake_cls)
@@ -925,7 +905,13 @@ class TestExclusiveAcl:
 
 class TestStorageLocationProvider:
     def props(self, **extra):
-        return {"bucket": "b", "base_key": None, "sts_enabled": False, **extra}
+        return {
+            "bucket": "b",
+            "base_key": None,
+            "sts_enabled": False,
+            "require_entity_authorization": False,
+            **extra,
+        }
 
     def test_create_read_delete(self, syn):
         provider = StorageLocationProvider()
@@ -933,14 +919,28 @@ class TestStorageLocationProvider:
         location_id = created.outs["storage_location_id"]
         assert created.id == str(location_id)
         assert created.outs["created_by"] == ME
-        assert syn.locations[location_id]["sts_enabled"] is None
+        assert syn.locations[created.id] == {
+            "bucket": "b",
+            "createdBy": ME,
+            "storageLocationId": location_id,
+        }
         read = provider.read(created.id, created.outs)
         assert read.outs == created.outs
         assert read.inputs == self.props()
 
         provider.delete(created.id, created.outs)  # Synapse cannot delete one
-        assert location_id in syn.locations
+        assert created.id in syn.locations
         assert provider.read("999", created.outs).id is None
+
+    def test_create_read_with_require_entity_authorization(self, syn):
+        provider = StorageLocationProvider()
+        props = self.props(base_key="k", require_entity_authorization=True)
+        created = provider.create(props)
+        assert syn.locations[created.id]["requireEntityAuthorization"] is True
+        assert syn.locations[created.id]["baseKey"] == "k"
+        read = provider.read(created.id, created.outs)
+        assert read.outs["require_entity_authorization"] is True
+        assert read.inputs == props
 
     def test_identical_location_returns_the_same_id(self, syn):
         provider = StorageLocationProvider()
@@ -948,12 +948,19 @@ class TestStorageLocationProvider:
         assert provider.create(self.props()).id == first.id
         sts = provider.create(self.props(sts_enabled=True))
         assert sts.id != first.id
-        assert syn.locations[int(sts.id)]["sts_enabled"] is True
+        assert syn.locations[sts.id]["stsEnabled"] is True
+        protected = provider.create(self.props(require_entity_authorization=True))
+        assert protected.id not in (first.id, sts.id)
 
     def test_any_change_replaces(self, syn):
         provider = StorageLocationProvider()
         olds = self.props()
-        for key, value in [("bucket", "c"), ("base_key", "k"), ("sts_enabled", True)]:
+        for key, value in [
+            ("bucket", "c"),
+            ("base_key", "k"),
+            ("sts_enabled", True),
+            ("require_entity_authorization", True),
+        ]:
             result = provider.diff("1", olds, self.props(**{key: value}))
             assert result.replaces == [key]
         same = {"bucket": "b", "base_key": ""}

@@ -208,7 +208,11 @@ def test_storage_resources_and_depends_on(mocks, monkeypatch):
     def check(_):
         made = mocks.created
         assert made["sts_acl"]["exclusive"] is True
-        assert made["loc"] == {"bucket": "b", "sts_enabled": True}
+        assert made["loc"] == {
+            "bucket": "b",
+            "sts_enabled": True,
+            "require_entity_authorization": False,
+        }
         assert made["dest"] == {"entity_id": "syn-sts", "locations": [42, 9]}
 
     return pulumi.Output.all(*[r.id for r in created.values()]).apply(check)

@@ -9,11 +9,13 @@ resources:
 
   # An external S3 location on the bucket, made the project's only upload
   # destination (replacing Synapse's default storage). Synapse checks that
-  # the bucket's owner.txt lists the user synapseformation logs in as.
+  # the bucket's owner.txt lists the user synapseformation logs in as, and
+  # serves each of the bucket's files only through its FileEntity.
   bucket_location:
     type: storage_location
     properties:
       bucket: example-bucket
+      require_entity_authorization: true
 
   project_uploads:
     type: upload_destination
@@ -51,6 +53,20 @@ resources:
     properties:
       resource: !Ref sts_folder
       locations: [!Ref sts_location]
+
+  reports_folder:
+    type: folder
+    properties:
+      name: "reports"
+      parent: !Ref study_project
+
+  # Synapse's default storage (location 1): a protected file can't be a
+  # RecordSet's data file.
+  reports_uploads:
+    type: upload_destination
+    properties:
+      resource: !Ref reports_folder
+      locations: [1]
 
   project_acl:
     type: acl
