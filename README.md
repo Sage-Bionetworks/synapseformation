@@ -46,8 +46,10 @@ export SYNAPSE_AUTH_TOKEN=<the accessToken in local/.state/user.json>
 synapseformation apply templates/example_template.yaml --yes
 ```
 
-The stack records the local endpoint, so its state is never applied to another Synapse.
-`tests/test_live.py` applies a template there, checks the team, project, folder and ACL it made, and destroys them; run it with `SYNAPSEFORMATION_LIVE_TEST=1` and the two variables above.
+The template's Pulumi stack records the local endpoint, so its state is never applied to another Synapse.
+`tests/test_live.py` applies templates there, checks what they made, and destroys it: a team, a project, a folder and an ACL, and a protected storage location on a new LocalStack bucket made the project's upload destination, with a folder on Synapse's default storage.
+Run it with `SYNAPSEFORMATION_LIVE_TEST=1` and the two variables above, and with `boto3` installed for the storage test, which writes the bucket's `owner.txt` to LocalStack (`AWS_ENDPOINT_URL`, by default `http://localhost:4566`).
+It refuses any endpoint not on this machine.
 
 ### State
 
